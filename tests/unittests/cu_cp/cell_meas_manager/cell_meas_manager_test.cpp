@@ -809,3 +809,49 @@ TEST_F(cell_meas_manager_test, when_new_meas_config_is_smaller_then_the_dropped_
   ASSERT_EQ(new_cfg.report_cfg_to_rem_list, std::vector<report_cfg_id_t>{uint_to_report_cfg_id(2)});
   ASSERT_EQ(new_cfg.meas_id_to_rem_list, std::vector<meas_id_t>{uint_to_meas_id(2)});
 }
+
+TEST_F(cell_meas_manager_test, when_inter_freq_event_is_reported_then_triggering_cell_is_handover_target)
+{
+  // The default config has two cells on different SSB frequencies, each the A3 (report config 2) neighbour of the other.
+  create_default_manager();
+
+  cu_cp_ue_index_t ue_index = ue_mng.add_ue(uint_to_cu_cp_du_index(0));
+  ASSERT_NE(ue_index, cu_cp_ue_index_t::invalid);
+  ASSERT_TRUE(ue_mng.set_plmn(ue_index, plmn_identity::test_value()));
+  const nr_cell_identity serving_nci = nr_cell_identity::create(0x19b0).value();
+  const nr_cell_identity target_nci  = nr_cell_identity::create(0x19b1).value();
+
+  std::optional<rrc_meas_cfg> meas_cfg = manager->get_measurement_config(ue_index, serving_nci);
+  ASSERT_TRUE(meas_cfg.has_value());
+
+  // Find the measId of the A3 event towards the inter-frequency neighbour.
+  std::optional<meas_id_t> a3_meas_id;
+  for (const auto& meas_id : meas_cfg->meas_id_to_add_mod_list) {
+    if (meas_id.report_cfg_id == uint_to_report_cfg_id(2)) {
+      a3_meas_id = meas_id.meas_id;
+    }
+  }
+  ASSERT_TRUE(a3_meas_id.has_value());
+
+  // The UE reports the inter-frequency cell (PCI 2) that met A3 in measResultNeighCells, while measResultBestNeighCell
+  // of the serving MO carries an unrelated co-channel cell (PCI 7).
+  rrc_meas_results report;
+  report.meas_id = a3_meas_id.value();
+  rrc_meas_result_serv_mo serv_mo;
+  serv_mo.serv_cell_id                                                              = 0;
+  serv_mo.meas_result_serving_cell.pci                                              = 1;
+  serv_mo.meas_result_serving_cell.cell_results.results_ssb_cell.emplace().rsrp     = 40;
+  serv_mo.meas_result_best_neigh_cell.emplace().pci                                 = 7;
+  serv_mo.meas_result_best_neigh_cell->cell_results.results_ssb_cell.emplace().rsrp = 35;
+  report.meas_result_serving_mo_list.emplace(0, serv_mo);
+  rrc_meas_result_nr inter_freq_cell;
+  inter_freq_cell.pci                                          = 2;
+  inter_freq_cell.cell_results.results_ssb_cell.emplace().rsrp = 50;
+  report.meas_result_neigh_cells.emplace().meas_result_list_nr.push_back(inter_freq_cell);
+
+  manager->report_measurement(ue_index, report);
+
+  ASSERT_EQ(mobility_manager.nof_neighbor_better_than_spcell, 1);
+  ASSERT_EQ(mobility_manager.last_neighbor_pci, pci_t{2});
+  ASSERT_EQ(mobility_manager.last_neighbor_nci, target_nci);
+}

@@ -24,7 +24,14 @@ public:
                                       std::optional<tac_t> neighbor_tac = std::nullopt) override
   {
     fmt::print("on_neighbor_better_than_spcell() called.\n");
+    last_neighbor_nci = neighbor_nci;
+    last_neighbor_pci = neighbor_pci;
+    ++nof_neighbor_better_than_spcell;
   }
+
+  std::optional<nr_cell_identity> last_neighbor_nci;
+  std::optional<pci_t>            last_neighbor_pci;
+  unsigned                        nof_neighbor_better_than_spcell = 0;
 };
 
 /// Fixture class to create cell meas manager object.
