@@ -47,10 +47,13 @@ slot_point slot_at_gap_phase(unsigned phase, unsigned nof_periods = 70)
 
 } // namespace
 
-TEST(is_inside_meas_gap_test, gap_spans_exactly_mgl_slots)
+TEST(is_inside_meas_gap_test, gap_spans_mgl_slots_advanced_by_mgta)
 {
-  // MGL is 6ms and there is one slot per subframe at 15kHz, so the gap covers the 6 slots at phases 0..5. Phase 6 is
-  // the first slot after the gap.
+  // MGL is 6ms and there is one slot per subframe at 15kHz, so the gap covers the 6 slots at phases 0..5. The 0.5ms
+  // mgta makes the UE start the gap early, which rounds up to the whole slot at phase -1 (79). Phase 6 is the first
+  // slot after the gap.
+  EXPECT_FALSE(is_inside_meas_gap(test_gap, slot_at_gap_phase(78)));
+  EXPECT_TRUE(is_inside_meas_gap(test_gap, slot_at_gap_phase(79))) << "mgta slot";
   for (unsigned phase = 0; phase != 6; ++phase) {
     EXPECT_TRUE(is_inside_meas_gap(test_gap, slot_at_gap_phase(phase))) << "phase " << phase;
   }
@@ -60,10 +63,11 @@ TEST(is_inside_meas_gap_test, gap_spans_exactly_mgl_slots)
 TEST(is_inside_ul_meas_gap_test, untracked_timing_advance_still_covers_the_trailing_slot)
 {
   // An untracked T_TA gets no leading guard, but keeps the trailing slot: a terrestrial UE is advanced by its own round
-  // trip, which the caller does not report. So the window is MGL + 1 slots at phases 0..6, unshifted.
+  // trip, which the caller does not report. With the mgta slot in front, the window is MGL + 2 slots at phases 79..6.
   constexpr std::optional<std::chrono::microseconds> no_ul_ta = std::nullopt;
 
-  EXPECT_FALSE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(79), no_ul_ta));
+  EXPECT_FALSE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(78), no_ul_ta));
+  EXPECT_TRUE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(79), no_ul_ta)) << "mgta slot";
   for (unsigned phase = 0; phase != 7; ++phase) {
     EXPECT_TRUE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(phase), no_ul_ta)) << "phase " << phase;
   }
@@ -86,12 +90,12 @@ TEST(is_inside_ul_meas_gap_test, ul_gap_is_shifted_by_the_ue_timing_advance)
 
 TEST(is_inside_ul_meas_gap_test, ul_gap_is_guarded_at_each_edge)
 {
-  // A guard slot at each edge on top of the slot the trailing edge gets for the truncation of T_TA, so the window spans
-  // MGL + 3 slots: phases 13..21 for a T_TA of 14 slots.
+  // A guard slot at each edge on top of the slot the trailing edge gets for the truncation of T_TA, plus the mgta slot
+  // in front, so the window spans MGL + 4 slots: phases 12..21 for a T_TA of 14 slots.
   constexpr std::chrono::microseconds ul_ta{14600};
 
-  EXPECT_FALSE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(12), ul_ta));
-  for (unsigned phase = 13; phase != 22; ++phase) {
+  EXPECT_FALSE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(11), ul_ta));
+  for (unsigned phase = 12; phase != 22; ++phase) {
     EXPECT_TRUE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(phase), ul_ta)) << "phase " << phase;
   }
   EXPECT_FALSE(is_inside_ul_meas_gap(test_gap, slot_at_gap_phase(22), ul_ta));

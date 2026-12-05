@@ -151,15 +151,31 @@ private:
   pattern_bitset supported;
 };
 
+/// Measurement Gap Timing Advance signalled by the DU (TS 38.331 GapConfig mgta, FR1 value).
+///
+/// The UE starts the gap this long before the gap subframe (TS 38.133, Section 9.1.2). With mgta=0 a gap whose offset
+/// equals the SMTC offset starts exactly at the SSB burst, and the UE's ~0.5ms RF retuning at gap start swallows the
+/// SSBs in the first slot of the half-frame (e.g. SSB index 0 of Case C), so inter-frequency cells are never detected.
+constexpr std::chrono::microseconds meas_gap_timing_advance{500};
+
+/// Number of slots the measurement gap starts early because of \ref meas_gap_timing_advance (rounded up).
+inline unsigned meas_gap_timing_advance_slots(unsigned slot_per_sf)
+{
+  return divide_ceil(static_cast<unsigned>(meas_gap_timing_advance.count()) * slot_per_sf, 1000U);
+}
+
 /// Determines whether a slot of the UE downlink timing grid is inside the measurement gap.
-/// \note mgta is not modelled, as the DU always signals mgta=ms0; otherwise the window would start mgta earlier.
+/// \note The window starts \ref meas_gap_timing_advance earlier than the gap offset, as signalled via mgta.
 inline bool is_inside_meas_gap(const meas_gap_config& gap, slot_point sl)
 {
   const unsigned slot_per_sf  = sl.nof_slots_per_subframe();
   const unsigned period_slots = static_cast<uint8_t>(gap.mgrp) * slot_per_sf;
-  const unsigned length_slots = std::ceil(meas_gap_length_to_msec(gap.mgl) * slot_per_sf);
-  const unsigned slot_mod     = (sl - gap.offset * slot_per_sf).count() % period_slots;
-  // The gap starts at the gap offset and spans MGL, hence slot_mod in [0, length_slots).
+  const unsigned mgta_slots   = meas_gap_timing_advance_slots(slot_per_sf);
+  const unsigned length_slots = std::ceil(meas_gap_length_to_msec(gap.mgl) * slot_per_sf) + mgta_slots;
+  // A whole period is added so that the start stays non-negative when mgta reaches below the gap offset.
+  const unsigned window_start = gap.offset * slot_per_sf + period_slots - mgta_slots;
+  const unsigned slot_mod     = (sl - window_start).count() % period_slots;
+  // The gap starts mgta before the gap offset and spans MGL (rounded up to whole slots), hence the extended window.
   return slot_mod < length_slots;
 }
 
@@ -188,9 +204,11 @@ is_inside_ul_meas_gap(const meas_gap_config& gap, slot_point ul_slot, std::optio
   // The trailing slot covers the true edge reaching into the next UL slot, which partially overlaps and is interrupted
   // too (TS 38.133, Section 9.1C.2). Unconditional: where T_TA is not tracked it is the only margin, so it holds only
   // while N_TA stays below one slot, i.e. up to a 75km cell radius at 30kHz.
-  const unsigned length_slots = std::ceil(meas_gap_length_to_msec(gap.mgl) * slot_per_sf) + 2 * guard_slots + 1;
+  const unsigned mgta_slots = meas_gap_timing_advance_slots(slot_per_sf);
+  const unsigned length_slots =
+      std::ceil(meas_gap_length_to_msec(gap.mgl) * slot_per_sf) + mgta_slots + 2 * guard_slots + 1;
   // A whole period is added so that the start stays non-negative when the guard reaches below the gap offset.
-  const unsigned window_start = gap.offset * slot_per_sf + period_slots + ta_slots - guard_slots;
+  const unsigned window_start = gap.offset * slot_per_sf + period_slots + ta_slots - guard_slots - mgta_slots;
   return (ul_slot - window_start).count() % period_slots < length_slots;
 }
 
