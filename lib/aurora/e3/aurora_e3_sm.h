@@ -64,10 +64,12 @@ enum class telemetry : uint32_t {
   handover      = 18, ///< root handover{}: HO executions per source DU and HO preparations.
   process       = 19, ///< root process{}: getrusage() of the RAN process.
   threads       = 20, ///< root threads[]: per-thread runtime distribution metrics.
+  ul_phy        = 21, ///< root ul_phy{}: UL L1 RSRP/RSSI (PUSCH, PUCCH) and invalid UCI decodes over all UEs.
+  ue_ul_phy     = 22, ///< ues[].ul_phy{}: per-UE UL L1 RSRP/RSSI and invalid UCI decodes.
 };
 
 /// Number of telemetry identifiers (1..nof_telemetry_ids are valid).
-constexpr uint32_t nof_telemetry_ids = 20;
+constexpr uint32_t nof_telemetry_ids = 22;
 
 /// Set of subscribed streams; bit (id - 1) is set for telemetry identifier id.
 using telemetry_mask = std::bitset<nof_telemetry_ids>;

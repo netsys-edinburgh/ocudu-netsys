@@ -50,6 +50,14 @@ constexpr stream_desc streams[] = {
     {e3sm::telemetry::handover, "handover", "object", "Handover executions per source DU and preparations"},
     {e3sm::telemetry::process, "process", "object", "getrusage() of the RAN process"},
     {e3sm::telemetry::threads, "threads", "array(object)", "Per-thread runtime distribution metrics"},
+    {e3sm::telemetry::ul_phy,
+     "ul_phy",
+     "object",
+     "UL L1 PUSCH/PUCCH RSRP and RSSI (dBFS, nof/avg/min/max) and invalid UCI decodes, over all UEs"},
+    {e3sm::telemetry::ue_ul_phy,
+     "ue_ul_phy",
+     "object",
+     "UL L1 PUSCH/PUCCH RSRP and RSSI (dBFS) and invalid UCI decodes [per-UE, ues[].ul_phy]"},
 };
 static_assert(sizeof(streams) / sizeof(streams[0]) == e3sm::nof_telemetry_ids, "one descriptor per telemetry id");
 
@@ -494,6 +502,49 @@ json encode_f1u(const aurora_metrics& m)
   return o;
 }
 
+json encode_ul_power(const aurora_ul_power_t& p)
+{
+  json o;
+  AURORA_E3_FIELD(o, p, nof);
+  AURORA_E3_FIELD(o, p, avg);
+  AURORA_E3_FIELD(o, p, min);
+  AURORA_E3_FIELD(o, p, max);
+  return o;
+}
+
+json encode_invalid_uci(const aurora_invalid_uci_t& u)
+{
+  json o;
+  AURORA_E3_FIELD(o, u, pucch_f0f1_harq);
+  AURORA_E3_FIELD(o, u, pucch_f2f3f4_harq);
+  AURORA_E3_FIELD(o, u, pusch_harq);
+  AURORA_E3_FIELD(o, u, pucch_f2f3f4_csi);
+  AURORA_E3_FIELD(o, u, pusch_csi);
+  return o;
+}
+
+json encode_ul_phy_ue(const aurora_ul_phy_ue_stats_t& u)
+{
+  json o;
+  o["pusch_rsrp"]  = encode_ul_power(u.pusch_rsrp);
+  o["pusch_rssi"]  = encode_ul_power(u.pusch_rssi);
+  o["pucch_rsrp"]  = encode_ul_power(u.pucch_rsrp);
+  o["pucch_rssi"]  = encode_ul_power(u.pucch_rssi);
+  o["invalid_uci"] = encode_invalid_uci(u.invalid_uci);
+  return o;
+}
+
+json encode_ul_phy(const aurora_metrics_ext& x)
+{
+  json o;
+  o["pusch_rsrp"]  = encode_ul_power(x.ul_phy_pusch_rsrp);
+  o["pusch_rssi"]  = encode_ul_power(x.ul_phy_pusch_rssi);
+  o["pucch_rsrp"]  = encode_ul_power(x.ul_phy_pucch_rsrp);
+  o["pucch_rssi"]  = encode_ul_power(x.ul_phy_pucch_rssi);
+  o["invalid_uci"] = encode_invalid_uci(x.ul_phy_invalid_uci);
+  return o;
+}
+
 json encode_handover(const aurora_metrics_ext& x)
 {
   json o;
@@ -593,6 +644,7 @@ json encode_ues(const aurora_metrics& m, const e3sm::telemetry_mask& mask)
   const bool rlc  = e3sm::has(mask, telemetry::ue_rlc);
   const bool pdcp = e3sm::has(mask, telemetry::ue_pdcp);
   const bool gtp  = e3sm::has(mask, telemetry::ue_gtp);
+  const bool phy  = e3sm::has(mask, telemetry::ue_ul_phy);
 
   json arr = json::array();
   for (unsigned i = 0; i != MAX_NO_UEs; ++i) {
@@ -611,6 +663,10 @@ json encode_ues(const aurora_metrics& m, const e3sm::telemetry_mask& mask)
     if (csi && m.ext.csi[i].rnti != 0) {
       ue["csi"] = encode_ue_csi(m.ext.csi[i]);
       rnti      = rnti != 0 ? rnti : m.ext.csi[i].rnti;
+    }
+    if (phy && m.ext.ul_phy[i].rnti != 0) {
+      ue["ul_phy"] = encode_ul_phy_ue(m.ext.ul_phy[i]);
+      rnti         = rnti != 0 ? rnti : m.ext.ul_phy[i].rnti;
     }
     if (rlc) {
       json rbs = encode_bearers(m.rlc_rb_stats[i], encode_rlc);
@@ -717,7 +773,8 @@ json e3sm::encode_protocol_data(const aurora_metrics& m, const telemetry_mask& m
     pd["hist"] = encode_histograms(m);
   }
   if (has(mask, telemetry::ue_mac) || has(mask, telemetry::ue_fapi) || has(mask, telemetry::ue_csi) ||
-      has(mask, telemetry::ue_rlc) || has(mask, telemetry::ue_pdcp) || has(mask, telemetry::ue_gtp)) {
+      has(mask, telemetry::ue_rlc) || has(mask, telemetry::ue_pdcp) || has(mask, telemetry::ue_gtp) ||
+      has(mask, telemetry::ue_ul_phy)) {
     pd["ues"] = encode_ues(m, mask);
   }
   if (has(mask, telemetry::f1c)) {
@@ -734,6 +791,9 @@ json e3sm::encode_protocol_data(const aurora_metrics& m, const telemetry_mask& m
   }
   if (has(mask, telemetry::threads)) {
     pd["threads"] = encode_threads(m.thread_stats);
+  }
+  if (has(mask, telemetry::ul_phy)) {
+    pd["ul_phy"] = encode_ul_phy(m.ext);
   }
   return pd;
 }

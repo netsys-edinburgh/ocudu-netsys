@@ -118,7 +118,7 @@ retries while InfluxDB is unreachable and holds the token.
 | `aurora_flow` | Group 1 flows (`bhtx_in_*` ... `mac_dl_bo*`) | `flow` | column suffix (`bytes`, `pkts`, ...) |
 | `aurora_thread` | `THREAD_<name>_*` | `thread` (name; `<name>_<tid>` for a repeated name) | metric (`total_events`, ...) |
 | `aurora_kpm` | `kpm_*` | | KPM name (`RRU.PrbTotDl`, ...) |
-| `aurora_f1c`, `aurora_f1u`, `aurora_rlc`, `aurora_pdcp`, `aurora_gtp`, `aurora_handover`, `aurora_rc`, `aurora_csi`, `aurora_rusage`, `aurora_infra` | `f1c_`, `f1u_`, `rlc_`, `pdcp_`, `gtp_`, `ho_`, `rc_`/`rc0_`, `csi_`, `ru_`, `infra_` | | column name |
+| `aurora_f1c`, `aurora_f1u`, `aurora_rlc`, `aurora_pdcp`, `aurora_gtp`, `aurora_handover`, `aurora_rc`, `aurora_csi`, `aurora_rusage`, `aurora_infra`, `aurora_phy` | `f1c_`, `f1u_`, `rlc_`, `pdcp_`, `gtp_`, `ho_`, `rc_`/`rc0_`, `csi_`, `ru_`, `infra_`, `ul_phy_` | | column name |
 | `aurora_anomaly` | `anomaly_label` (string field, set by the anomaly-injector sidecar) | | column name |
 | `aurora_mac` | every other column (HARQ, CRC, SINR/CQI/BSR, FAPI, MAC aggregates, ...) | | column name |
 
@@ -138,6 +138,8 @@ Check `ext.version` (`AURORA_EXT_VERSION`) and `ext.size` before using it.
 | `ext.ho_du[16]` | Handover executions per source gNB-DU ID: interval and cumulative attempts/successes, plus the success rate. |
 | `ext.ho_prep_*` | N2 handover preparations (CU-CP level). |
 | `ext.anomaly_label` | Version 2. Anomaly label set by the anomaly-injector sidecar, see [Anomaly label](#anomaly-label). |
+| `ext.ul_phy[100]` | Version 3. UL L1 measurements per UE over the interval, see [UL L1 measurements](#ul-l1-measurements). |
+| `ext.ul_phy_*` | Version 3. The same, pooled over every report of every UE. |
 
 The CSI quantities in `ext.csi[100]` are:
 - CRI/SSBRI and L1-RSRP lists;
@@ -150,8 +152,27 @@ The CSI quantities in `ext.csi[100]` are:
 Quantities missing from the last report read `0xFF` (`AURORA_CSI_NOT_REPORTED`).
 
 RC cell 0 `handover_*` is the total over all DUs. `aurora_reader` appends the extension CSV columns (`csi_*`,
-`ul_failure_*`, `ho_*`) after all OAI columns, then `anomaly_label` as the last column, and prints the tables with
-`--once`.
+`ul_failure_*`, `ul_phy_*`, `ho_*`) after all OAI columns, then `anomaly_label` as the last column, and prints the
+tables with `--once`.
+
+### UL L1 measurements
+
+These come from the FAPI indications of the L1, so they work with any FAPI L1, including the NVIDIA Aerial L1 (cuPHY)
+through the Aerial plugin. They do not depend on OCUDU's own upper PHY.
+
+| Quantity | Source |
+|----------|--------|
+| `pusch_rsrp`, `pusch_rssi` | CRC.indication, per PUSCH. Reported from `ocudu_scheduler_adapter::cell_handler::handle_crc`, because the scheduler does not receive the RSSI. |
+| `pucch_rsrp`, `pucch_rssi` | UCI.indication, PUCCH format 0/1 and 2/3/4 PDUs. Reported from `uci_cell_decoder::decode_uci`. |
+| `invalid_uci` | UCI.indication with failed detection or CRC: HARQ-ACK on PUCCH F0/F1, PUCCH F2/F3/F4 or PUSCH, and CSI on PUCCH F2/F3/F4 or PUSCH. Same classes as the scheduler metrics `nof_*_invalid_{harqs,csis}`. Reported from `cell_event_manager::handle_uci_pdu`. |
+
+- Powers are in dBFS, the OCUDU FAPI convention. Each is `{nof, avg, min, max}` over the interval; all four are 0
+  when `nof` is 0. The cell values pool every report, so a UE with more reports weighs more.
+- The L1 must report the quantities. The Aerial plugin enables the RSSI and RSRP measurement TLVs in CONFIG.request,
+  and converts Aerial's dBm values to dBFS with its calibration value.
+- Not covered: OCUDU upper-PHY metrics (`upper_phy_metrics`: LDPC, channel estimation, per-stage latency and CPU,
+  PHY BLER/EVM), the PHY USDT probes and ACC100 counters. None of them exist when Aerial runs the L1. The Aerial L1
+  telemetry is served by the cuBB `NVIDIA_L1` E3 agent.
 
 ## Semantics vs. OAI
 
@@ -189,6 +210,7 @@ The following stay the same as OAI:
 | 1 mac_dl_bo | scheduler DL buffer-state indication, summed over LCIDs per UE |
 | 2 HARQ | `cell_event_manager::handle_harq_ind` (ACK / NACK / DTX per HARQ process) |
 | 3 CRC | `cell_event_manager::handle_ue_crc` |
+| ext UL L1 (`ul_phy_*`) | FAPI CRC.indication / UCI.indication, see [UL L1 measurements](#ul-l1-measurements) |
 | 5, 6, 7 FAPI | `lib/scheduler/logging/aurora_sched_tap.cpp`: every PDSCH/PUSCH UE grant of each slot result |
 | 4, 8, 11, 12 aggregates | publisher (`aurora_publish.cpp`) from per-UE MAC state |
 | 11 sched loop / PRB use | `cell_scheduler::run_slot` decision latency, real cell PRB count and DL/UL slot count (OAI assumed 106 PRBs) |

@@ -118,6 +118,7 @@ void fapi_to_mac_indications_fastpath_translator::on_crc_indication(const fapi::
   pdu.tb_crc_success      = msg.pdu.tb_crc_status_ok;
   pdu.ul_sinr_dB          = msg.pdu.ul_sinr_metric_dB;
   pdu.ul_rsrp_dBFS        = to_dBFS(msg.pdu.rsrp);
+  pdu.ul_rssi_dBFS        = to_dBFS(msg.pdu.rssi);
   pdu.time_advance_offset = msg.pdu.timing_advance_offset;
 
   if (OCUDU_UNLIKELY(logger.debug.enabled())) {

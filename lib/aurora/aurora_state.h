@@ -7,6 +7,7 @@
 
 #include "aurora_shm.h"
 #include "ocudu/aurora/aurora.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -103,6 +104,31 @@ struct stat_acc {
   }
 };
 
+/// Interval count/min/max/sum of a dB quantity, held in milli-dB (C++17 has no atomic floating-point add).
+struct db_acc {
+  std::atomic<uint32_t> count{0};
+  std::atomic<int64_t>  sum_mdb{0};
+  std::atomic<int32_t>  min_mdb{std::numeric_limits<int32_t>::max()};
+  std::atomic<int32_t>  max_mdb{std::numeric_limits<int32_t>::min()};
+
+  void record(float db)
+  {
+    // Clamp before the conversion: FAPI power values are bounded, but a corrupt one must not overflow int32.
+    auto mdb = static_cast<int32_t>(std::max(-1.0e6F, std::min(1.0e6F, db)) * 1000.0F);
+    count.fetch_add(1, std::memory_order_relaxed);
+    sum_mdb.fetch_add(mdb, std::memory_order_relaxed);
+    atomic_min(min_mdb, mdb);
+    atomic_max(max_mdb, mdb);
+  }
+  void reset()
+  {
+    set(count, 0U);
+    set(sum_mdb, int64_t{0});
+    set(min_mdb, std::numeric_limits<int32_t>::max());
+    set(max_mdb, std::numeric_limits<int32_t>::min());
+  }
+};
+
 /// One F1AP elementary procedure (request / response).
 struct f1c_proc_acc {
   std::atomic<uint32_t> attempts{0}, success{0}, failure{0};
@@ -173,6 +199,10 @@ struct mac_ue_acc {
   std::atomic<uint32_t> pusch_kos{0}, pucch_kos{0};
   std::atomic<bool>     ul_failure{false};
   std::atomic<uint64_t> ul_failure_since_ns{0};
+
+  // UL L1 measurements of the interval (FAPI CRC.indication / UCI.indication).
+  db_acc pusch_rsrp, pusch_rssi, pucch_rsrp, pucch_rssi;
+  std::array<std::atomic<uint32_t>, static_cast<unsigned>(invalid_uci::nof_kinds)> invalid_uci_cnt{};
 
   // Last DL buffer occupancy per logical channel.
   std::array<std::atomic<uint32_t>, max_lcids> dl_bo{};

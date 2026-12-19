@@ -79,6 +79,12 @@ void reset_mac_ue(mac_ue_acc& u)
   for (auto* a : {&u.pusch_snr, &u.pucch_snr, &u.rsrp_dbm}) {
     set(*a, 0.0F);
   }
+  for (auto* a : {&u.pusch_rsrp, &u.pusch_rssi, &u.pucch_rsrp, &u.pucch_rssi}) {
+    a->reset();
+  }
+  for (auto& c : u.invalid_uci_cnt) {
+    set(c, 0U);
+  }
   set(u.ul_failure, false);
   set(u.dl_granted, false);
   set(u.ul_granted, false);
@@ -301,6 +307,38 @@ void aurora::on_pucch_snr(unsigned ue_index, float snr_db) noexcept
 {
   if (mac_ue_acc* u = mac_ue(ue_index); u != nullptr && std::isfinite(snr_db)) {
     set(u->pucch_snr, snr_db);
+  }
+}
+
+void aurora::on_ul_power(unsigned             ue_index,
+                         ul_power_channel     channel,
+                         std::optional<float> rsrp_dbfs,
+                         std::optional<float> rssi_dbfs) noexcept
+{
+  if (!rsrp_dbfs.has_value() && !rssi_dbfs.has_value()) {
+    return;
+  }
+  mac_ue_acc* u = mac_ue(ue_index);
+  if (u == nullptr) {
+    return;
+  }
+  const bool pusch = channel == ul_power_channel::pusch;
+  if (rsrp_dbfs.has_value() && std::isfinite(*rsrp_dbfs)) {
+    (pusch ? u->pusch_rsrp : u->pucch_rsrp).record(*rsrp_dbfs);
+  }
+  if (rssi_dbfs.has_value() && std::isfinite(*rssi_dbfs)) {
+    (pusch ? u->pusch_rssi : u->pucch_rssi).record(*rssi_dbfs);
+  }
+}
+
+void aurora::on_invalid_uci(unsigned ue_index, invalid_uci kind) noexcept
+{
+  auto k = static_cast<unsigned>(kind);
+  if (k >= static_cast<unsigned>(invalid_uci::nof_kinds)) {
+    return;
+  }
+  if (mac_ue_acc* u = mac_ue(ue_index)) {
+    add(u->invalid_uci_cnt[k], 1U);
   }
 }
 

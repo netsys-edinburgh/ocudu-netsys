@@ -187,7 +187,77 @@ struct ue_totals {
   uint64_t dl_tbs    = 0, ul_tbs = 0;
   uint64_t ul_dtx    = 0, ul_harq = 0;
   uint32_t fapi_ues  = 0;
+  // UL L1 measurements pooled over every report of every UE (milli-dB).
+  struct db_pool {
+    uint64_t n = 0;
+    int64_t  sum_mdb = 0;
+    int32_t  min_mdb = INT32_MAX, max_mdb = INT32_MIN;
+  };
+  db_pool              pusch_rsrp, pusch_rssi, pucch_rsrp, pucch_rssi;
+  aurora_invalid_uci_t invalid_uci{};
 };
+
+/// Moves one interval of a dB accumulator into `out` (dB) and adds it to the cell pool.
+void drain_db(db_acc& a, aurora_ul_power_t& out, ue_totals::db_pool& pool)
+{
+  uint32_t n   = take(a.count);
+  int64_t  sum = take(a.sum_mdb);
+  int32_t  mn  = take(a.min_mdb, std::numeric_limits<int32_t>::max());
+  int32_t  mx  = take(a.max_mdb, std::numeric_limits<int32_t>::min());
+  out          = aurora_ul_power_t{};
+  if (n == 0) {
+    return;
+  }
+  // A hook racing with the drain can leave min/max unset for a counted sample; fall back to the mean.
+  float avg = float(double(sum) / n / 1000.0);
+  out.nof   = n;
+  out.avg   = avg;
+  out.min   = mn != std::numeric_limits<int32_t>::max() ? float(mn) / 1000.0F : avg;
+  out.max   = mx != std::numeric_limits<int32_t>::min() ? float(mx) / 1000.0F : avg;
+  pool.n += n;
+  pool.sum_mdb += sum;
+  pool.min_mdb = std::min(pool.min_mdb, int32_t(out.min * 1000.0F));
+  pool.max_mdb = std::max(pool.max_mdb, int32_t(out.max * 1000.0F));
+}
+
+void publish_ul_phy_ue(aurora_ul_phy_ue_stats_t& o, mac_ue_acc& u, uint32_t rnti, ue_totals& t)
+{
+  o.rnti = rnti;
+  drain_db(u.pusch_rsrp, o.pusch_rsrp, t.pusch_rsrp);
+  drain_db(u.pusch_rssi, o.pusch_rssi, t.pusch_rssi);
+  drain_db(u.pucch_rsrp, o.pucch_rsrp, t.pucch_rsrp);
+  drain_db(u.pucch_rssi, o.pucch_rssi, t.pucch_rssi);
+  auto c = [&u](invalid_uci k) { return take(u.invalid_uci_cnt[static_cast<unsigned>(k)]); };
+  o.invalid_uci.pucch_f0f1_harq   = c(invalid_uci::pucch_f0f1_harq);
+  o.invalid_uci.pucch_f2f3f4_harq = c(invalid_uci::pucch_f2f3f4_harq);
+  o.invalid_uci.pusch_harq        = c(invalid_uci::pusch_harq);
+  o.invalid_uci.pucch_f2f3f4_csi  = c(invalid_uci::pucch_f2f3f4_csi);
+  o.invalid_uci.pusch_csi         = c(invalid_uci::pusch_csi);
+  t.invalid_uci.pucch_f0f1_harq += o.invalid_uci.pucch_f0f1_harq;
+  t.invalid_uci.pucch_f2f3f4_harq += o.invalid_uci.pucch_f2f3f4_harq;
+  t.invalid_uci.pusch_harq += o.invalid_uci.pusch_harq;
+  t.invalid_uci.pucch_f2f3f4_csi += o.invalid_uci.pucch_f2f3f4_csi;
+  t.invalid_uci.pusch_csi += o.invalid_uci.pusch_csi;
+}
+
+void publish_ul_phy_cell(aurora_metrics_ext& x, const ue_totals& t)
+{
+  auto out = [](const ue_totals::db_pool& p) {
+    aurora_ul_power_t o{};
+    if (p.n != 0) {
+      o.nof = uint32_t(std::min<uint64_t>(p.n, u32_max));
+      o.avg = float(double(p.sum_mdb) / double(p.n) / 1000.0);
+      o.min = float(p.min_mdb) / 1000.0F;
+      o.max = float(p.max_mdb) / 1000.0F;
+    }
+    return o;
+  };
+  x.ul_phy_pusch_rsrp  = out(t.pusch_rsrp);
+  x.ul_phy_pusch_rssi  = out(t.pusch_rssi);
+  x.ul_phy_pucch_rsrp  = out(t.pucch_rsrp);
+  x.ul_phy_pucch_rssi  = out(t.pucch_rssi);
+  x.ul_phy_invalid_uci = t.invalid_uci;
+}
 
 void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& t, uint64_t now_ns, unsigned interval_ms)
 {
@@ -195,10 +265,12 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
   aurora_fapi_ue_metrics_t& f = m.fapi_ue_metrics[slot];
   std::memset(&f, 0, sizeof(f));
 
-  aurora_csi_ue_stats_t& csi = m.ext.csi[slot];
+  aurora_csi_ue_stats_t&    csi    = m.ext.csi[slot];
+  aurora_ul_phy_ue_stats_t& ul_phy = m.ext.ul_phy[slot];
   if (!get(u.active)) {
     std::memset(&o, 0, sizeof(o));
     std::memset(&csi, 0, sizeof(csi));
+    std::memset(&ul_phy, 0, sizeof(ul_phy));
     return;
   }
   if (take(u.reset_starvation, false)) {
@@ -217,6 +289,9 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
   csi.rnti                = o.rnti;
   csi.nof_reports         = take(u.csi_reports);
   csi.nof_invalid_reports = take(u.csi_invalid_reports);
+
+  // OCUDU extension: UL L1 measurements.
+  publish_ul_phy_ue(ul_phy, u, o.rnti, t);
 
   o.dl_aggr_tbs        = take(u.dl_tbs);
   o.ul_aggr_tbs        = take(u.ul_tbs);
@@ -734,6 +809,7 @@ void detail::publish_interval(aurora_metrics& m, global_state& st)
   for (unsigned slot = 0; slot != max_nof_ues; ++slot) {
     publish_mac_ue(m, st.mac_ues[slot], slot, t, now_ns, unsigned(st.cfg.collection_interval.count()));
   }
+  publish_ul_phy_cell(m.ext, t);
   publish_rlc(m, st);
   uint64_t pdcp_tx = 0, pdcp_rx = 0;
   publish_pdcp(m, st, pdcp_tx, pdcp_rx);

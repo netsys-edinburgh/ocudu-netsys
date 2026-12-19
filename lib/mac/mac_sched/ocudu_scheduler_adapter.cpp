@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "ocudu_scheduler_adapter.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/scheduler/result/sched_result.h"
 #include "ocudu/scheduler/scheduler_factory.h"
 #include "ocudu/support/async/async_timer.h"
@@ -411,6 +412,10 @@ void ocudu_scheduler_adapter::cell_handler::handle_crc(const mac_crc_indication_
     pdu.ul_sinr_dB                 = mac_pdu.ul_sinr_dB;
     pdu.ul_rsrp_dBFS               = mac_pdu.ul_rsrp_dBFS;
     pdu.time_advance_offset        = mac_pdu.time_advance_offset;
+    // AURORA: L1 PUSCH power measurements. The RSSI is not forwarded to the scheduler, so report it from here.
+    if (pdu.ue_index != INVALID_DU_UE_INDEX) {
+      aurora::on_ul_power(pdu.ue_index, aurora::ul_power_channel::pusch, mac_pdu.ul_rsrp_dBFS, mac_pdu.ul_rssi_dBFS);
+    }
   }
 
   // Forward CRC indication to the scheduler.

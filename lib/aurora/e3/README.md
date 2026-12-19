@@ -11,7 +11,7 @@ connects to each agent as one entry of its `e3_agents` list.
 |---|---|---|
 | Source | `cuPHY-CP/data_lake/e3_agent.*` | `lib/aurora/e3/aurora_e3_agent.*` |
 | RAN function | `2` (NVIDIA KPM) | `100` (`AURORA_KPM`) |
-| Telemetry ID granularity | one field per ID (79 IDs) | one field group (stream) per ID (20 IDs) |
+| Telemetry ID granularity | one field per ID (79 IDs) | one field group (stream) per ID (22 IDs) |
 | Indication trigger | each PUSCH / SRS slot | each AURORA collection interval (`collection_interval_ms`) |
 | Time reference | `sfn`, `slot`, `timestamp` (ns) | `timestamp_us` (wall clock, us) |
 | Bulk data | POSIX shm `/e3_ran_buffers` (IQ, H estimates) | none: everything is inline JSON |
@@ -50,11 +50,11 @@ The socket roles are the same as in the cuBB agent. The agent binds all three so
   - `e3apProtocolVersion` must be `1.0.0`.
   - The response assigns the `dAppIdentifier` and sets `ranIdentifier` to `OCUDU_GNB`, `OCUDU_DU`, `OCUDU_CU`,
     `OCUDU_CU_CP` or `OCUDU_CU_UP`.
-  - It lists one RAN function: id `100`, `ranFunctionName` `AURORA_KPM`, `telemetryIdentifierList` 1..20,
+  - It lists one RAN function: id `100`, `ranFunctionName` `AURORA_KPM`, `telemetryIdentifierList` 1..22,
     `ranFunctionData` with one stream descriptor per ID.
 - **Subscription.**
   - `ranFunctionIdentifier` must be `100`.
-  - `telemetryIdentifierList` must be non-empty, with IDs in 1..20.
+  - `telemetryIdentifierList` must be non-empty, with IDs in 1..22.
   - `periodicity` is in us and defaults to the collection interval.
   - `subscriptionTime` is in s; `0` means no expiry.
   - Requests for dApps set up through another agent are ignored, as in the cuBB agent.
@@ -100,6 +100,8 @@ The identifiers are wire values. Never reorder or reuse one; add new streams at 
 | 18 | `handover` | `du[]` executions per source DU and HO preparations |
 | 19 | `process` | `getrusage()` of the RAN process |
 | 20 | `threads[]` | Per-thread runtime distribution (only valid slots) |
+| 21 | `ul_phy` | UL L1 measurements over all UEs: `pusch_rsrp`, `pusch_rssi`, `pucch_rsrp`, `pucch_rssi` (dBFS `{nof, avg, min, max}`, pooled over every report) and `invalid_uci` counters |
+| 22 | `ues[].ul_phy` | The same per UE |
 
 **Per-UE layout.**
 - `ues[]` holds one entry per active UE slot: `{"ue_slot": <0..99>, "rnti": <key>, "mac": {...}, "csi": {...},

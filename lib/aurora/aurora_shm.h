@@ -316,7 +316,7 @@ typedef struct {
  * OCUDU extension (appended after the OAI layout, which stays byte-identical so OAI-built readers keep working on the
  * common prefix). Check `ext.version` / `ext.size` before using it.
  * =================================================================================================================== */
-#define AURORA_EXT_VERSION         2   /* 2: anomaly_label */
+#define AURORA_EXT_VERSION         3   /* 2: anomaly_label, 3: ul_phy */
 #define AURORA_ANOMALY_LABEL_LEN   32  /* anomaly_label, NUL included */
 #define AURORA_CSI_MAX_RS          4   /* csi_max_nof_reported_rs */
 #define AURORA_CSI_MAX_SUBBANDS    18  /* csi_max_nof_subbands */
@@ -385,6 +385,36 @@ typedef struct {
     double   exec_success_rate;       /* exec_success_total / exec_attempts_total */
 } aurora_du_ho_stats_t;
 
+/* One UL power quantity over the collection interval, in dBFS as reported by the L1 through FAPI (OCUDU convention).
+ * min/max/avg are 0 when nof == 0. */
+typedef struct {
+    uint32_t nof;                     /* interval: reports carrying the quantity */
+    float    avg;
+    float    min;
+    float    max;
+} aurora_ul_power_t;
+
+/* Invalid UCI decodes (UCI.indication with failed detection/CRC), same classes as the OCUDU scheduler metrics. */
+typedef struct {
+    uint32_t pucch_f0f1_harq;         /* HARQ-ACK on PUCCH format 0/1 not detected */
+    uint32_t pucch_f2f3f4_harq;       /* HARQ-ACK on PUCCH format 2/3/4 failed decoding */
+    uint32_t pusch_harq;              /* HARQ-ACK multiplexed on PUSCH failed decoding */
+    uint32_t pucch_f2f3f4_csi;        /* CSI on PUCCH format 2/3/4 failed decoding */
+    uint32_t pusch_csi;               /* CSI multiplexed on PUSCH failed decoding */
+} aurora_invalid_uci_t;
+
+/* UL L1 measurements of one UE from the FAPI CRC.indication (PUSCH) and UCI.indication (PUCCH). Indexed like
+ * mac_ue_stats; rnti == 0 means unused. Filled by any FAPI L1, e.g. the NVIDIA Aerial L1 (cuPHY), which reports
+ * RSRP/RSSI only when the CONFIG.request enables the RSRP/RSSI measurement TLVs. */
+typedef struct {
+    uint32_t             rnti;
+    aurora_ul_power_t    pusch_rsrp;
+    aurora_ul_power_t    pusch_rssi;
+    aurora_ul_power_t    pucch_rsrp;
+    aurora_ul_power_t    pucch_rssi;
+    aurora_invalid_uci_t invalid_uci; /* interval */
+} aurora_ul_phy_ue_stats_t;
+
 /* A F1AP request without outcome after this time counts as a procedure timeout. */
 #define AURORA_F1C_PROC_TIMEOUT_MS 5000
 
@@ -406,6 +436,16 @@ struct aurora_metrics_ext {
     /* Version 2. Anomaly label set by the anomaly-injector sidecar (ANOMALY "LABEL value=..."), NUL-terminated,
      * [a-z0-9_+-]. Kept until the sidecar sends another one; "normal" until the first. */
     char                 anomaly_label[AURORA_ANOMALY_LABEL_LEN];
+
+    /* Version 3. UL L1 measurements (FAPI CRC.indication / UCI.indication), per UE and over all UEs of the process.
+     * The cell values pool every report of the interval (not a mean of the UE means). */
+    aurora_ul_phy_ue_stats_t ul_phy[MAX_NO_UEs];
+    aurora_ul_power_t        ul_phy_pusch_rsrp;
+    aurora_ul_power_t        ul_phy_pusch_rssi;
+    aurora_ul_power_t        ul_phy_pucch_rsrp;
+    aurora_ul_power_t        ul_phy_pucch_rssi;
+    aurora_invalid_uci_t     ul_phy_invalid_uci;
+    uint32_t                 _pad1;
 };
 
 /* One F1AP elementary procedure (request / response) over the collection interval. */

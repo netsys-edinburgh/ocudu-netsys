@@ -41,6 +41,11 @@ std::unique_ptr<aurora_metrics> make_snapshot()
   m->rlc_rb_stats[3][4].rnti     = 0x4601;
   m->rlc_rb_stats[3][4].rbid     = 4;
   m->gtp_tunnel_stats[5][0].rnti = 6; // A UE slot with only a GTP-U tunnel (CU-UP style key).
+  m->ext.ul_phy[3].rnti                        = 0x4601;
+  m->ext.ul_phy[3].pusch_rsrp.nof              = 4;
+  m->ext.ul_phy[3].pusch_rsrp.avg              = -71.5F;
+  m->ext.ul_phy[3].invalid_uci.pucch_f0f1_harq = 2;
+  m->ext.ul_phy_pucch_rssi.nof                 = 9;
   return m;
 }
 
@@ -89,6 +94,11 @@ TEST(aurora_e3_sm, all_streams_encode_root_and_per_ue_data)
   EXPECT_EQ(ue["rnti"], 0x4601U);
   EXPECT_EQ(ue["mac"]["wb_cqi"], 12U);
   EXPECT_EQ(ue["csi"]["cri"].size(), 2U);
+  EXPECT_EQ(ue["ul_phy"]["pusch_rsrp"]["nof"], 4U);
+  EXPECT_FLOAT_EQ(ue["ul_phy"]["pusch_rsrp"]["avg"].get<float>(), -71.5F);
+  EXPECT_EQ(ue["ul_phy"]["invalid_uci"]["pucch_f0f1_harq"], 2U);
+  EXPECT_FALSE(pd["ues"][1].contains("ul_phy"));
+  EXPECT_EQ(pd["ul_phy"]["pucch_rssi"]["nof"], 9U);
   ASSERT_EQ(ue["rlc"].size(), 1U);
   EXPECT_EQ(ue["rlc"][0]["rbid"], 4U);
   EXPECT_FALSE(ue.contains("gtp"));

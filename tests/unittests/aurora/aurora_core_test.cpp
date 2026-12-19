@@ -157,6 +157,54 @@ TEST_F(aurora_core_test, ul_crc_and_sinr)
   EXPECT_EQ(r.mac_ue_stats[2].rnti, 0x4602U);
 }
 
+TEST_F(aurora_core_test, ul_phy_power_and_invalid_uci_per_ue_and_pooled)
+{
+  on_ue_created(1, 0x4601);
+  on_ue_created(4, 0x4604);
+  on_ul_power(1, ul_power_channel::pusch, -60.0F, -50.0F);
+  on_ul_power(1, ul_power_channel::pusch, -70.0F, std::nullopt);
+  on_ul_power(4, ul_power_channel::pusch, -80.0F, std::nullopt);
+  on_ul_power(4, ul_power_channel::pucch, std::nullopt, -45.5F);
+  on_ul_power(9, ul_power_channel::pusch, -10.0F, -10.0F); // Unknown UE: dropped.
+  on_invalid_uci(1, invalid_uci::pucch_f0f1_harq);
+  on_invalid_uci(1, invalid_uci::pucch_f0f1_harq);
+  on_invalid_uci(4, invalid_uci::pusch_csi);
+
+  const aurora_metrics&           r  = publish();
+  const aurora_ul_phy_ue_stats_t& u1 = r.ext.ul_phy[1];
+  EXPECT_EQ(r.ext.version, AURORA_EXT_VERSION);
+  EXPECT_EQ(u1.rnti, 0x4601U);
+  EXPECT_EQ(u1.pusch_rsrp.nof, 2U);
+  EXPECT_NEAR(u1.pusch_rsrp.avg, -65.0F, 1e-3);
+  EXPECT_NEAR(u1.pusch_rsrp.min, -70.0F, 1e-3);
+  EXPECT_NEAR(u1.pusch_rsrp.max, -60.0F, 1e-3);
+  EXPECT_EQ(u1.pusch_rssi.nof, 1U);
+  EXPECT_EQ(u1.pucch_rsrp.nof, 0U);
+  EXPECT_EQ(u1.invalid_uci.pucch_f0f1_harq, 2U);
+  EXPECT_NEAR(r.ext.ul_phy[4].pucch_rssi.avg, -45.5F, 1e-3);
+  EXPECT_EQ(r.ext.ul_phy[4].invalid_uci.pusch_csi, 1U);
+
+  // Cell values pool every report: PUSCH RSRP {-60, -70, -80}.
+  EXPECT_EQ(r.ext.ul_phy_pusch_rsrp.nof, 3U);
+  EXPECT_NEAR(r.ext.ul_phy_pusch_rsrp.avg, -70.0F, 1e-3);
+  EXPECT_NEAR(r.ext.ul_phy_pusch_rsrp.min, -80.0F, 1e-3);
+  EXPECT_NEAR(r.ext.ul_phy_pusch_rsrp.max, -60.0F, 1e-3);
+  EXPECT_EQ(r.ext.ul_phy_pucch_rssi.nof, 1U);
+  EXPECT_EQ(r.ext.ul_phy_invalid_uci.pucch_f0f1_harq, 2U);
+  EXPECT_EQ(r.ext.ul_phy_invalid_uci.pusch_csi, 1U);
+
+  // Interval values: the next interval starts empty.
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.ul_phy[1].pusch_rsrp.nof, 0U);
+  EXPECT_EQ(r2.ext.ul_phy[1].pusch_rsrp.avg, 0.0F);
+  EXPECT_EQ(r2.ext.ul_phy[1].invalid_uci.pucch_f0f1_harq, 0U);
+  EXPECT_EQ(r2.ext.ul_phy_pusch_rsrp.nof, 0U);
+
+  // A removed UE leaves an empty slot.
+  on_ue_removed(4);
+  EXPECT_EQ(publish().ext.ul_phy[4].rnti, 0U);
+}
+
 TEST_F(aurora_core_test, fapi_dl_ul_aggregates_histograms_and_per_ue_snapshot)
 {
   on_ue_created(3, 0x4603);

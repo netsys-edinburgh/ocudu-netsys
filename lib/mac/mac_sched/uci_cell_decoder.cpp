@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "uci_cell_decoder.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/ran/csi_report/csi_report_on_pucch_helpers.h"
 #include "ocudu/ran/csi_report/csi_report_on_pusch_helpers.h"
 #include "ocudu/scheduler/resource_grid_util.h"
@@ -140,6 +141,9 @@ uci_indication uci_cell_decoder::decode_uci(const mac_uci_indication_message& ms
 
     if (const auto* pucch_f0f1 = std::get_if<mac_uci_pdu::pucch_f0_or_f1_type>(&mac_uci.pdu)) {
       uci_indication::uci_pdu::uci_pucch_f0_or_f1_pdu pdu{};
+      // AURORA: L1 PUCCH power measurements (not forwarded to the scheduler).
+      aurora::on_ul_power(
+          uci_pdu.ue_index, aurora::ul_power_channel::pucch, pucch_f0f1->rsrp_dBFS, pucch_f0f1->rssi_dBFS);
 
       pdu.ul_sinr_dB          = pucch_f0f1->ul_sinr_dB;
       pdu.time_advance_offset = pucch_f0f1->time_advance_offset;
@@ -225,6 +229,9 @@ uci_indication uci_cell_decoder::decode_uci(const mac_uci_indication_message& ms
 
     } else if (const auto* pucch_f2f3f4 = std::get_if<mac_uci_pdu::pucch_f2_or_f3_or_f4_type>(&mac_uci.pdu)) {
       auto& pdu = uci_pdu.pdu.emplace<uci_indication::uci_pdu::uci_pucch_f2_or_f3_or_f4_pdu>();
+      // AURORA: L1 PUCCH power measurements (not forwarded to the scheduler).
+      aurora::on_ul_power(
+          uci_pdu.ue_index, aurora::ul_power_channel::pucch, pucch_f2f3f4->rsrp_dBFS, pucch_f2f3f4->rssi_dBFS);
 
       pdu.ul_sinr_dB          = pucch_f2f3f4->ul_sinr_dB;
       pdu.time_advance_offset = pucch_f2f3f4->time_advance_offset;

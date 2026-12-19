@@ -839,6 +839,18 @@ void cell_event_manager::handle_uci_pdu(slot_point uci_sl, const uci_indication:
   if (action->ul_sinr_dB.has_value() and action->type != uci_action::pdu_type::pusch) {
     aurora::on_pucch_snr(uci_pdu.ue_index, *action->ul_sinr_dB);
   }
+  // AURORA: UCI the L1 could not decode, classified like cell_metrics_handler::handle_uci_pdu_indication().
+  if (not action->uci_valid and not action->harq_ack_bits.empty()) {
+    aurora::on_invalid_uci(uci_pdu.ue_index,
+                           action->type == uci_action::pdu_type::pucch_f0f1     ? aurora::invalid_uci::pucch_f0f1_harq
+                           : action->type == uci_action::pdu_type::pucch_f2f3f4 ? aurora::invalid_uci::pucch_f2f3f4_harq
+                                                                                : aurora::invalid_uci::pusch_harq);
+  }
+  if (action->csi.has_value() and not action->csi->valid) {
+    aurora::on_invalid_uci(uci_pdu.ue_index,
+                           action->type == uci_action::pdu_type::pucch_f2f3f4 ? aurora::invalid_uci::pucch_f2f3f4_csi
+                                                                              : aurora::invalid_uci::pusch_csi);
+  }
 }
 
 bool cell_event_manager::is_msgb_harq_ack_slot(rnti_t rnti, slot_point uci_sl) const

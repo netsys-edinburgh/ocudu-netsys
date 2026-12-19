@@ -187,6 +187,10 @@ typedef struct {
     aurora_du_ho_stats_t ho_du[EXT_CSV_HO_DUS];
     int      anomaly_present;                  /* producer publishes the anomaly label (extension version >= 2) */
     char     anomaly_label[AURORA_ANOMALY_LABEL_LEN];
+    /* Extension version >= 3: UL L1 measurements pooled over all UEs (FAPI CRC.indication / UCI.indication). */
+    aurora_ul_power_t    ul_phy_pusch_rsrp, ul_phy_pusch_rssi, ul_phy_pucch_rsrp, ul_phy_pucch_rssi;
+    aurora_invalid_uci_t ul_phy_invalid_uci;
+    uint32_t             ul_phy_ues;           /* UEs with at least one UL power report this interval */
 } ext_snap_t;
 
 /* =========================================================
@@ -476,6 +480,18 @@ static void fill_ext_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
         if (c->pmi_i11 != AURORA_CSI_NOT_REPORTED) agg_add(&e->csi_pmi_i11, c->pmi_i11);
         if (c->pmi_i2 != AURORA_CSI_NOT_REPORTED) agg_add(&e->csi_pmi_i2, c->pmi_i2);
         if (c->pmi_type < 4) e->pmi_type_ues[c->pmi_type]++;
+    }
+    if (x->version >= 3 && x->size >= offsetof(struct aurora_metrics_ext, ul_phy_invalid_uci) + sizeof(x->ul_phy_invalid_uci)) {
+        e->ul_phy_pusch_rsrp  = x->ul_phy_pusch_rsrp;
+        e->ul_phy_pusch_rssi  = x->ul_phy_pusch_rssi;
+        e->ul_phy_pucch_rsrp  = x->ul_phy_pucch_rsrp;
+        e->ul_phy_pucch_rssi  = x->ul_phy_pucch_rssi;
+        e->ul_phy_invalid_uci = x->ul_phy_invalid_uci;
+        for (int i = 0; i < MAX_NO_UEs; i++) {
+            const aurora_ul_phy_ue_stats_t *p = &x->ul_phy[i];
+            if (p->rnti != 0 && (p->pusch_rsrp.nof || p->pusch_rssi.nof || p->pucch_rsrp.nof || p->pucch_rssi.nof))
+                e->ul_phy_ues++;
+        }
     }
     e->ho_prep_attempts       = x->ho_prep_attempts;
     e->ho_prep_success        = x->ho_prep_success;
@@ -934,6 +950,13 @@ static void write_ext_csv_header(FILE *fp, const csv_gates_t *g)
             "," AGG3("csi_pmi_i11") "," AGG3("csi_pmi_i2")
             ",csi_pmi_none_ues,csi_pmi_two_port_ues,csi_pmi_typeI_ues,csi_pmi_typeII_ues"
             ",ul_failure_ues," AGG3("ul_failure_timer_ms"));
+        /* UL L1 measurements (dBFS), pooled over every report of the interval. */
+        static const char *const pw[] = {"pusch_rsrp", "pusch_rssi", "pucch_rsrp", "pucch_rssi"};
+        fprintf(fp, ",ul_phy_ues");
+        for (int k = 0; k < 4; k++)
+            fprintf(fp, ",ul_phy_%s_nof,ul_phy_%s_avg,ul_phy_%s_min,ul_phy_%s_max", pw[k], pw[k], pw[k], pw[k]);
+        fprintf(fp, ",ul_phy_invalid_harq_pucch_f0f1,ul_phy_invalid_harq_pucch_f2f3f4,ul_phy_invalid_harq_pusch"
+                    ",ul_phy_invalid_csi_pucch_f2f3f4,ul_phy_invalid_csi_pusch");
     }
     if (g->handover) {
         fprintf(fp, ",ho_prep_attempts,ho_prep_success,ho_prep_attempts_total,ho_prep_success_total,ho_du_count");
@@ -978,6 +1001,14 @@ static void write_ext_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *
         fprintf(fp, ",%u,%u,%u,%u,%u", e->pmi_type_ues[0], e->pmi_type_ues[1], e->pmi_type_ues[2],
                 e->pmi_type_ues[3], e->ul_failure_ues);
         write_agg3(fp, &e->ul_failure_timer_ms);
+        const aurora_ul_power_t *pw[] = {&e->ul_phy_pusch_rsrp, &e->ul_phy_pusch_rssi, &e->ul_phy_pucch_rsrp,
+                                         &e->ul_phy_pucch_rssi};
+        fprintf(fp, ",%u", e->ul_phy_ues);
+        for (int k = 0; k < 4; k++)
+            fprintf(fp, ",%u,%.2f,%.2f,%.2f", pw[k]->nof, (double)pw[k]->avg, (double)pw[k]->min, (double)pw[k]->max);
+        const aurora_invalid_uci_t *iu = &e->ul_phy_invalid_uci;
+        fprintf(fp, ",%u,%u,%u,%u,%u", iu->pucch_f0f1_harq, iu->pucch_f2f3f4_harq, iu->pusch_harq, iu->pucch_f2f3f4_csi,
+                iu->pusch_csi);
     }
     if (g->handover) {
         fprintf(fp, ",%u,%u,%u,%u,%u", e->ho_prep_attempts, e->ho_prep_success, e->ho_prep_attempts_total,

@@ -35,6 +35,8 @@ struct mac_crc_pdu {
   std::optional<phy_time_unit> time_advance_offset;
   /// Index of the RA preamble that originated this PDU, set only for MsgA PUSCH receptions.
   std::optional<uint8_t> rapid;
+  /// PUSCH RSSI value in dBFS.
+  std::optional<float> ul_rssi_dBFS;
 };
 
 /// List of Uplink CRC indication PDUs for a given slot.

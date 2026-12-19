@@ -130,6 +130,30 @@ void on_ul_dtx(unsigned ue_index) noexcept;
 void on_harq_max_retx_failure(unsigned ue_index, bool is_dl) noexcept;
 void on_pucch_snr(unsigned ue_index, float snr_db) noexcept;
 
+/// UL channel of an L1 power measurement.
+enum class ul_power_channel : unsigned { pusch, pucch };
+
+/// UL received power of one PUSCH (FAPI CRC.indication) or PUCCH (FAPI UCI.indication) as reported by the L1, in dBFS
+/// (OCUDU FAPI convention). Quantities the L1 does not report are std::nullopt. With the NVIDIA Aerial L1 they are
+/// reported only when the CONFIG.request enables the RSRP/RSSI measurement TLVs.
+void on_ul_power(unsigned                 ue_index,
+                 ul_power_channel         channel,
+                 std::optional<float>     rsrp_dbfs,
+                 std::optional<float>     rssi_dbfs) noexcept;
+
+/// Kind of UCI that the L1 could not decode (same classes as the scheduler metrics nof_*_invalid_{harqs,csis}).
+enum class invalid_uci : unsigned {
+  pucch_f0f1_harq,   ///< HARQ-ACK on PUCCH format 0/1 not detected.
+  pucch_f2f3f4_harq, ///< HARQ-ACK on PUCCH format 2/3/4 failed decoding.
+  pusch_harq,        ///< HARQ-ACK multiplexed on PUSCH failed decoding.
+  pucch_f2f3f4_csi,  ///< CSI on PUCCH format 2/3/4 failed decoding.
+  pusch_csi,         ///< CSI multiplexed on PUSCH failed decoding.
+  nof_kinds
+};
+
+/// One UCI the L1 reported as not decodable.
+void on_invalid_uci(unsigned ue_index, invalid_uci kind) noexcept;
+
 /// UL Timing Advance command for a UE, in units of Tc. Three independent UL references, each
 /// surfaced where the scheduler already consumes a time_advance_offset: PUSCH/CRC (general TA),
 /// SRS, and PUCCH. Aggregated per interval into the top-level {ta,srs_ta,pucch_ta}_{min,max,avg}.
