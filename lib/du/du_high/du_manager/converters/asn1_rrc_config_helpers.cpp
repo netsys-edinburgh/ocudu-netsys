@@ -4030,7 +4030,8 @@ static gap_cfg_s make_gap_cfg(const meas_gap_config& cfg)
   if (not asn1::number_to_enum(gap.mgrp, (uint8_t)cfg.mgrp)) {
     gap.mgrp.value = asn1::rrc_nr::gap_cfg_s::mgrp_opts::nulltype;
   }
-  gap.mgta.value = gap_cfg_s::mgta_opts::ms0;
+  // Must match meas_gap_timing_advance, which the scheduler uses to blank the advanced gap window.
+  gap.mgta.value = gap_cfg_s::mgta_opts::ms0dot5;
 
   return gap;
 }

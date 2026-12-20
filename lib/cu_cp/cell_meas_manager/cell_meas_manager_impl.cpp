@@ -695,36 +695,52 @@ void cell_meas_manager::report_measurement(cu_cp_ue_index_t ue_index, const rrc_
       }
     }
   } else {
-    // For meas_id with e.g. A3 event configured:
+    // For meas_id with e.g. A3 event configured.
 
-    // Iterate through serving cell results and check if best neighbor is reported.
-    for (const auto& serv_cell : meas_results.meas_result_serving_mo_list) {
-      if (serv_cell.meas_result_best_neigh_cell.has_value()) {
-        // Report this cell.
-        if (serv_cell.meas_result_best_neigh_cell.value().pci.has_value()) {
-          mobility_mng_notifier.on_neighbor_better_than_spcell(
-              ue_index,
-              meas_ctxt.nci.gnb_id(meas_ctxt.gnb_id_bit_length),
-              meas_ctxt.nci,
-              serv_cell.meas_result_best_neigh_cell.value().pci.value(),
-              serving_cell.serving_cell_cfg.plmn,
-              serving_cell.serving_cell_cfg.tac);
+    // Reports the neighbour with the given PCI, taking its identity from the serving cell's neighbour list when it is
+    // configured there, so that an inter-CU handover gets the target's own gNB-ID, NCI, PLMN and TAC.
+    auto report_neighbor = [&](pci_t neighbor_pci) {
+      for (const auto& ncell : serving_cell.ncells) {
+        const auto ncell_it = cfg.cells.find(ncell.nci);
+        if (ncell_it == cfg.cells.end()) {
+          continue;
+        }
+        const serving_cell_meas_config& ncell_cfg = ncell_it->second.serving_cell_cfg;
+        if (ncell_cfg.pci.has_value() && ncell_cfg.pci.value() == neighbor_pci) {
+          mobility_mng_notifier.on_neighbor_better_than_spcell(ue_index,
+                                                               ncell_cfg.nci.gnb_id(ncell_cfg.gnb_id_bit_length),
+                                                               ncell_cfg.nci,
+                                                               neighbor_pci,
+                                                               ncell_cfg.plmn,
+                                                               ncell_cfg.tac);
           return;
         }
       }
-    }
-
-    // Find strongest neighbor cell.
-    std::optional<pci_t> strongest_neighbor = find_strongest_neighbor(ue_index, meas_results, logger);
-    if (strongest_neighbor.has_value()) {
-      // Report cell.
       mobility_mng_notifier.on_neighbor_better_than_spcell(ue_index,
                                                            meas_ctxt.nci.gnb_id(meas_ctxt.gnb_id_bit_length),
                                                            meas_ctxt.nci,
-                                                           strongest_neighbor.value(),
+                                                           neighbor_pci,
                                                            serving_cell.serving_cell_cfg.plmn,
                                                            serving_cell.serving_cell_cfg.tac);
+    };
+
+    // The cells that fulfilled the event are reported in measResultNeighCells, on the frequency of the measId's
+    // measObject (TS 38.331, Section 5.5.5.1). measResultBestNeighCell of a serving MO instead carries the best cell on
+    // that serving frequency, which for an inter-frequency measId is not the cell that triggered the event: using it
+    // first hands the UE over to a co-channel cell instead of the reported inter-frequency target.
+    std::optional<pci_t> strongest_neighbor = find_strongest_neighbor(ue_index, meas_results, logger);
+    if (strongest_neighbor.has_value()) {
+      report_neighbor(strongest_neighbor.value());
       return;
+    }
+
+    // Fall back to the best neighbour of the serving MOs when the report carries no usable neighbour results.
+    for (const auto& serv_cell : meas_results.meas_result_serving_mo_list) {
+      if (serv_cell.meas_result_best_neigh_cell.has_value() &&
+          serv_cell.meas_result_best_neigh_cell.value().pci.has_value()) {
+        report_neighbor(serv_cell.meas_result_best_neigh_cell.value().pci.value());
+        return;
+      }
     }
   }
 }
