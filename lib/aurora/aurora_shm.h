@@ -316,7 +316,8 @@ typedef struct {
  * OCUDU extension (appended after the OAI layout, which stays byte-identical so OAI-built readers keep working on the
  * common prefix). Check `ext.version` / `ext.size` before using it.
  * =================================================================================================================== */
-#define AURORA_EXT_VERSION         3   /* 2: anomaly_label, 3: ul_phy */
+#define AURORA_EXT_VERSION         9   /* 2: anomaly_label, 3: ul_phy, 4: sched/du_high, 5: rlc/pdcp, 6: cu-cp,
+                                          7: l1_fapi, 8: bufpool, 9: ue_ext/ho_du_overflow */
 #define AURORA_ANOMALY_LABEL_LEN   32  /* anomaly_label, NUL included */
 #define AURORA_CSI_MAX_RS          4   /* csi_max_nof_reported_rs */
 #define AURORA_CSI_MAX_SUBBANDS    18  /* csi_max_nof_subbands */
@@ -415,6 +416,298 @@ typedef struct {
     aurora_invalid_uci_t invalid_uci; /* interval */
 } aurora_ul_phy_ue_stats_t;
 
+/* Scheduler decision latency histogram: AURORA_SCHED_LAT_BINS bins of AURORA_SCHED_LAT_BIN_US, last bin open. */
+#define AURORA_SCHED_LAT_BINS      10
+#define AURORA_SCHED_LAT_BIN_US    50
+
+/* Per-UE scheduler delays (aurora_sched_ue_stats_t.delay[], ext.sched_delay[]). */
+#define AURORA_SCHED_DELAY_UL_CE          0  /* PHR MAC CE reception to processing */
+#define AURORA_SCHED_DELAY_CRC            1  /* PUSCH slot to CRC.indication processing */
+#define AURORA_SCHED_DELAY_PUSCH_HARQ     2  /* PUSCH slot to processing of its HARQ-ACK */
+#define AURORA_SCHED_DELAY_PUCCH_HARQ     3  /* PUCCH slot to processing of its HARQ-ACK */
+#define AURORA_SCHED_DELAY_SR_TO_PUSCH    4  /* oldest unserved SR to the next PUSCH grant */
+#define AURORA_SCHED_DELAY_PDSCH_DISTANCE 5  /* gap between consecutive PDSCH grants */
+#define AURORA_SCHED_DELAY_PUSCH_DISTANCE 6  /* gap between consecutive PUSCH grants */
+#define AURORA_SCHED_DELAY_SRB0_FLUSH     7  /* SRB0 DL buffer non-empty to empty */
+#define AURORA_SCHED_DELAY_SRB1_FLUSH     8  /* SRB1 DL buffer non-empty to empty */
+#define AURORA_SCHED_DELAY_KINDS          9
+
+/* FAPI ERROR.indication breakdown. Codes 0..12 are the SCF error codes; index AURORA_FAPI_ERR_CODE_OTHER holds the
+ * rest. Message types: DL_TTI, UL_TTI, UL_DCI, TX_Data, other. */
+#define AURORA_FAPI_ERR_CODES      16
+#define AURORA_FAPI_ERR_CODE_OTHER 15
+#define AURORA_FAPI_ERR_MSG_DL_TTI  0
+#define AURORA_FAPI_ERR_MSG_UL_TTI  1
+#define AURORA_FAPI_ERR_MSG_UL_DCI  2
+#define AURORA_FAPI_ERR_MSG_TX_DATA 3
+#define AURORA_FAPI_ERR_MSG_OTHER   4
+#define AURORA_FAPI_ERR_MSGS        5
+
+/* One delay over the collection interval, in ms. avg_ms/max_ms are 0 when nof == 0. */
+typedef struct {
+    uint32_t nof;                     /* interval: samples */
+    float    avg_ms;
+    float    max_ms;
+} aurora_delay_t;
+
+/* One processing latency over the collection interval, in us. All 0 when nof == 0. */
+typedef struct {
+    uint32_t nof;                     /* interval: samples */
+    float    avg_us;
+    float    min_us;
+    float    max_us;
+} aurora_lat_t;
+
+/* Failed scheduler allocation attempts over the interval (sched_result failed_attempts). */
+typedef struct {
+    uint32_t dl_pdcch;                /* DL PDCCH, common and UE-dedicated SearchSpaces */
+    uint32_t ul_pdcch;                /* UL PDCCH, common and UE-dedicated SearchSpaces */
+    uint32_t common_dl_pdcch;         /* subset of dl_pdcch in common SearchSpaces */
+    uint32_t common_ul_pdcch;         /* subset of ul_pdcch in common SearchSpaces */
+    uint32_t uci;                     /* UCI allocations */
+    uint32_t fallback_uci;            /* fallback DL grants dropped for a common HARQ-ACK PUCCH collision */
+} aurora_sched_failed_t;
+
+/* FAPI ERROR.indication messages received from the L1 over the interval. */
+typedef struct {
+    uint32_t total;
+    uint32_t by_code[AURORA_FAPI_ERR_CODES];  /* SCF error code, AURORA_FAPI_ERR_CODE_OTHER for the rest */
+    uint32_t by_msg[AURORA_FAPI_ERR_MSGS];    /* AURORA_FAPI_ERR_MSG_* */
+} aurora_fapi_err_ind_t;
+
+/* Per-UE scheduler stats that mac_ue_stats lacks. Indexed like mac_ue_stats; rnti == 0 means unused. */
+typedef struct {
+    uint32_t       rnti;
+    aurora_delay_t delay[AURORA_SCHED_DELAY_KINDS];   /* interval, AURORA_SCHED_DELAY_* */
+    uint32_t       dl_harq_ack;       /* interval: DL HARQ-ACK ACKs */
+    uint32_t       dl_harq_nack;      /* interval: DL HARQ-ACK NACKs and DTX */
+    uint32_t       ul_crc_ok;         /* interval: PUSCH CRC OK */
+    uint32_t       ul_crc_nok;        /* interval: PUSCH CRC KO */
+    int32_t        ta_tc;             /* last PUSCH TA offset, Tc */
+    int32_t        srs_ta_tc;         /* last SRS TA offset, Tc */
+    int32_t        pucch_ta_tc;       /* last PUCCH TA offset, Tc */
+    uint32_t       dl_bo_bytes;       /* last DL buffer occupancy, sum over LCIDs */
+    uint32_t       dl_bo_srb_bytes;   /* same, SRB LCIDs 0..2 only */
+} aurora_sched_ue_stats_t;
+
+/* Per-UE counters that neither mac_ue_stats nor sched_ue carry (extension version 9). Indexed like mac_ue_stats;
+ * rnti == 0 means unused. */
+typedef struct {
+    uint32_t rnti;
+    uint32_t dl_harq_dtx;             /* interval: DL HARQ-ACK DTX (not detected), a subset of sched_ue.dl_harq_nack */
+} aurora_ue_ext_t;
+
+/* RLC MAC pull latency histogram (ext.rlc_pull_lat_hist): bin i holds pulls of [i, i+1) us, the last bin >= 7 us. Same
+ * binning as the OCUDU RLC metrics (pdu_latency_hist_ns). */
+#define AURORA_RLC_PULL_LAT_BINS   8
+
+/* RLC counters and latencies of one bearer that the OAI layout (aurora_rlc_radio_bearer_stats_t) does not carry.
+ * Indexed like rlc_rb_stats; rnti == 0 means unused. Interval values; the averages are 0 when nof == 0. */
+typedef struct {
+    uint32_t rnti;
+    uint32_t tx_sdu_dropped;          /* TX SDUs dropped on a full SDU queue */
+    uint32_t tx_sdu_discarded;        /* TX SDUs discarded on PDCP request */
+    uint32_t tx_sdu_discard_failures; /* PDCP discard requests that found no SDU to discard */
+    uint32_t rx_pdu_malformed;        /* malformed RX PDUs */
+    uint32_t tx_sdu_lat_nof;          /* TX SDU latency: SDU arrival to MAC pull of its last byte */
+    uint32_t tx_sdu_lat_avg_us;
+    uint32_t tx_sdu_lat_max_us;
+    uint32_t tx_pull_lat_nof;         /* duration of the MAC pulls (pull_pdu) */
+    uint32_t tx_pull_lat_avg_ns;
+    uint32_t tx_pull_lat_max_ns;
+    uint32_t rx_sdu_lat_nof;          /* RX SDU latency: first segment to delivery to PDCP */
+    uint32_t rx_sdu_lat_avg_us;
+    uint32_t rx_sdu_lat_max_us;
+} aurora_rlc_rb_ext_t;
+
+/* PDCP CPU use and latencies of one bearer that the OAI layout (aurora_pdcp_radio_bearer_stats_t) does not carry.
+ * Indexed like pdcp_rb_stats; rnti == 0 means unused. Interval values; the averages are 0 when nof == 0.
+ * cpu_pct = crypto time / collection interval x 100, so 100 is one core fully used by this bearer. */
+typedef struct {
+    uint32_t rnti;
+    float    tx_cpu_pct;              /* TX (DL) header, ciphering and integrity protection */
+    float    rx_cpu_pct;              /* RX (UL) deciphering and integrity verification */
+    uint32_t tx_proc_nof;
+    float    tx_proc_avg_ns;
+    uint32_t rx_proc_nof;
+    float    rx_proc_avg_ns;
+    uint32_t rx_sdu_lat_nof;          /* RX (UL) SDU latency: PDU reception to delivery to the upper layer */
+    float    rx_sdu_lat_avg_us;
+    uint32_t rx_sdu_lat_max_us;
+    uint32_t tx_sdu_lat_max_us;       /* TX (DL) SDU latency (sojourn): SDU arrival to hand-over to the lower layer */
+    uint32_t rx_integrity_failed;     /* RX PDUs that failed integrity verification */
+    uint32_t tx_sdu_lat_nof;
+    float    tx_sdu_lat_avg_us;
+} aurora_pdcp_rb_ext_t;
+
+/* CU-CP (extension version 6). */
+#define AURORA_MAX_MEAS_NEIGH      8   /* neighbour cells kept per UE measurement report */
+#define AURORA_MAX_CUCP_CELLS      16  /* served cells of the DUs connected to the CU-CP */
+#define AURORA_MAX_AMFS            4
+#define AURORA_AMF_NAME_LEN        32  /* amf_name, NUL included */
+/* NGAP causes, indexed as OCUDU cause_to_index(): radio network 0..56, transport 57..58, NAS 59..62, protocol
+ * 63..69, misc 70..74. */
+#define AURORA_NGAP_NOF_CAUSES             75
+#define AURORA_NGAP_CAUSE_RADIO_NETWORK    0
+#define AURORA_NGAP_CAUSE_TRANSPORT        57
+#define AURORA_NGAP_CAUSE_NAS              59
+#define AURORA_NGAP_CAUSE_PROTOCOL         63
+#define AURORA_NGAP_CAUSE_MISC             70
+
+/* aurora_meas_cell_t.valid bits. */
+#define AURORA_MEAS_RSRP           0x1
+#define AURORA_MEAS_RSRQ           0x2
+#define AURORA_MEAS_SINR           0x4
+
+/* aurora_cucp_ue_t.rrc_state, same values as OCUDU rrc_state. */
+#define AURORA_RRC_STATE_IDLE      0
+#define AURORA_RRC_STATE_CONNECTED 1
+#define AURORA_RRC_STATE_INACTIVE  2
+
+/* RRC re-establishments and RRC connection counts of the CU-CP, summed over its DUs (OCUDU rrc_du_metrics). The
+ * means are time-weighted over the interval; the maxima are the largest count seen in the interval. */
+typedef struct {
+    uint32_t reest_attempts;                    /* interval */
+    uint32_t reest_success_with_ue_ctx;         /* interval */
+    uint32_t reest_success_without_ue_ctx;      /* interval: fallback to RRC setup */
+    uint32_t reest_attempts_total;              /* cumulative */
+    uint32_t reest_success_with_ue_ctx_total;   /* cumulative */
+    uint32_t reest_success_without_ue_ctx_total;/* cumulative */
+    uint32_t conn_cur;                          /* RRC_CONNECTED UEs at the end of the interval */
+    uint32_t conn_max;
+    float    conn_mean;
+    uint32_t inactive_cur;                      /* RRC_INACTIVE UEs at the end of the interval */
+    uint32_t inactive_max;
+    float    inactive_mean;
+} aurora_rrc_stats_t;
+
+/* SSB quantities of one cell in a UE measurement report. Only the quantities flagged in valid were reported. */
+typedef struct {
+    float    rsrp_dbm;                /* SS-RSRP, dBm */
+    float    rsrq_db;                 /* SS-RSRQ, dB */
+    float    sinr_db;                 /* SS-SINR, dB */
+    uint16_t pci;
+    uint8_t  valid;                   /* AURORA_MEAS_* bits */
+    uint8_t  _pad;
+} aurora_meas_cell_t;
+
+/* Last RRC measurement report of one UE (CU-CP). Indexed by CU-CP UE index % MAX_NO_UEs; valid == 0 means unused. */
+typedef struct {
+    uint32_t           valid;
+    uint32_t           cu_cp_ue_index;
+    uint32_t           rnti;
+    uint32_t           nof_reports;   /* interval */
+    uint16_t           serving_pci;
+    uint16_t           nof_neigh;     /* entries of neigh[], in report order, truncated to AURORA_MAX_MEAS_NEIGH */
+    aurora_meas_cell_t serving;
+    aurora_meas_cell_t neigh[AURORA_MAX_MEAS_NEIGH];
+} aurora_ue_meas_t;
+
+/* One UE of the CU-CP. The masked IMEISV (from NGAP) is a device identifier. */
+typedef struct {
+    uint32_t valid;
+    uint16_t rnti;
+    uint16_t pci;                     /* PCell */
+    uint64_t gnb_du_id;
+    uint8_t  rrc_state;               /* AURORA_RRC_STATE_* */
+    uint8_t  has_imeisv;
+    uint16_t _pad;
+    uint32_t cu_cp_ue_index;
+    uint64_t masked_imeisv;           /* valid if has_imeisv */
+} aurora_cucp_ue_t;
+
+/* One served cell of a DU connected to the CU-CP (F1 Setup / gNB-DU Configuration Update). */
+typedef struct {
+    uint64_t gnb_du_id;
+    uint64_t nci;                     /* NR cell identity, 36 bits */
+    uint32_t plmn;                    /* PLMN identity, BCD (OCUDU plmn_identity::to_bcd()) */
+    uint16_t pci;
+    uint16_t valid;
+} aurora_cucp_cell_t;
+
+/* One AMF of the CU-CP (NGAP). PDU session counters are summed over every S-NSSAI. */
+typedef struct {
+    char     amf_name[AURORA_AMF_NAME_LEN];
+    uint32_t valid;
+    uint32_t amf_index;
+    uint32_t connected;
+    uint32_t up_events;               /* interval: transitions to connected */
+    uint32_t down_events;             /* interval: transitions to disconnected */
+    uint32_t pdu_requested_total;     /* cumulative: PDU sessions requested to set up */
+    uint32_t pdu_setup_total;         /* cumulative: PDU sessions set up */
+    uint32_t pdu_failed_total;        /* cumulative: PDU sessions that failed to set up */
+    uint32_t pdu_requested;           /* interval */
+    uint32_t pdu_setup;               /* interval */
+    uint32_t pdu_failed;              /* interval */
+    uint32_t cn_paging_total;         /* cumulative: CN-initiated paging requests */
+    uint32_t cn_paging;               /* interval */
+    uint32_t pdu_failed_by_cause_total[AURORA_NGAP_NOF_CAUSES]; /* cumulative, AURORA_NGAP_CAUSE_* index */
+    uint32_t pdu_failed_by_cause[AURORA_NGAP_NOF_CAUSES];       /* interval */
+} aurora_ngap_amf_t;
+
+/* L1 FAPI P7 PDU types (aurora_l1_fapi_sector_t.dl_pdus[] / ul_pdus[]), in FAPI variant order. */
+#define AURORA_L1_FAPI_DL_PDCCH    0
+#define AURORA_L1_FAPI_DL_PDSCH    1
+#define AURORA_L1_FAPI_DL_CSI_RS   2
+#define AURORA_L1_FAPI_DL_SSB      3
+#define AURORA_L1_FAPI_DL_PRS      4
+#define AURORA_L1_FAPI_DL_PDU_TYPES 5
+#define AURORA_L1_FAPI_UL_PRACH    0
+#define AURORA_L1_FAPI_UL_PUSCH    1
+#define AURORA_L1_FAPI_UL_PUCCH    2
+#define AURORA_L1_FAPI_UL_SRS      3
+#define AURORA_L1_FAPI_UL_PDU_TYPES 4
+/* UCI.indication kinds (aurora_l1_fapi_sector_t.uci_ind[]). */
+#define AURORA_L1_FAPI_UCI_PUSCH      0
+#define AURORA_L1_FAPI_UCI_PUCCH_F0F1 1
+#define AURORA_L1_FAPI_UCI_PUCCH_F234 2
+#define AURORA_L1_FAPI_UCI_KINDS      3
+
+/* L1 FAPI P7 boundary of one sector (cell) of the DU process, seen by the MAC-side FAPI translators: SLOT.indication
+ * timing, P7 requests sent to the L1, UL indications, RACH.indication and ERROR.indication. Filled by any FAPI L1,
+ * e.g. the NVIDIA Aerial L1 through the Aerial plugin. Interval values, except valid and numerology. Times use the
+ * DU monotonic clock at the translator. All min/avg/max are 0 when their count is 0. */
+typedef struct {
+    uint32_t valid;                   /* 1 once the sector has exchanged a FAPI message */
+    uint32_t numerology;              /* of the last SLOT.indication */
+    uint32_t slot_ind;                /* SLOT.indications */
+    uint32_t slot_missed;             /* slots skipped between consecutive SLOT.indications */
+    uint32_t slot_non_advancing;      /* SLOT.indications that repeat or go back */
+    uint32_t slot_interval_min_ns;    /* time between consecutive SLOT.indications */
+    uint32_t slot_interval_max_ns;
+    float    slot_interval_avg_ns;
+    float    slot_jitter_avg_ns;      /* |interval - nominal slot x slots advanced| */
+    uint32_t slot_jitter_max_ns;
+    uint32_t dl_tti_req;              /* DL_TTI.requests */
+    uint32_t ul_tti_req;              /* UL_TTI.requests */
+    uint32_t ul_dci_req;              /* UL_DCI.requests */
+    uint32_t tx_data_req;             /* TX_Data.requests */
+    uint32_t dl_pdus[AURORA_L1_FAPI_DL_PDU_TYPES]; /* DL_TTI.request PDUs, AURORA_L1_FAPI_DL_* */
+    uint32_t ul_pdus[AURORA_L1_FAPI_UL_PDU_TYPES]; /* UL_TTI.request PDUs, AURORA_L1_FAPI_UL_* */
+    uint32_t ul_dci_pdcch;            /* UL_DCI.request PDCCH PDUs */
+    uint32_t tx_data_pdus;            /* TX_Data.request PDUs */
+    uint32_t _pad0;
+    uint64_t tx_data_bytes;           /* TX_Data.request payload bytes */
+    uint32_t rx_data_ind;             /* RX_Data.indications */
+    uint32_t rx_data_empty;           /* RX_Data.indications with an empty TB (not decoded) */
+    uint64_t rx_data_bytes;           /* RX_Data.indication TB bytes */
+    uint32_t crc_ind;                 /* CRC.indications */
+    uint32_t crc_ko;                  /* CRC.indications with a failed TB CRC */
+    uint32_t uci_ind[AURORA_L1_FAPI_UCI_KINDS]; /* UCI.indications, AURORA_L1_FAPI_UCI_* */
+    uint32_t srs_ind;                 /* SRS.indications */
+    uint32_t rach_ind;                /* RACH.indications (PRACH occasions with a detection) */
+    uint32_t prach_preambles;         /* preambles over every RACH.indication */
+    aurora_ul_power_t prach_pwr;      /* preamble power, dBFS */
+    aurora_ul_power_t prach_rssi;     /* occasion average RSSI, dBFS */
+    aurora_ul_power_t prach_snr;      /* occasion average SNR, dB */
+    float    prach_ta_avg_tc;         /* preamble timing advance, Tc units */
+    uint32_t prach_ta_max_tc;
+    uint32_t ul_lag_nof;              /* CRC/UCI.indications with a lag sample */
+    float    ul_lag_avg_slots;        /* last SLOT.indication slot - CRC/UCI.indication slot */
+    uint32_t ul_lag_max_slots;
+    uint32_t err_ind;                 /* ERROR.indications (breakdown pooled in ext.sched_err_ind) */
+} aurora_l1_fapi_sector_t;
+
 /* A F1AP request without outcome after this time counts as a procedure timeout. */
 #define AURORA_F1C_PROC_TIMEOUT_MS 5000
 
@@ -446,6 +739,96 @@ struct aurora_metrics_ext {
     aurora_ul_power_t        ul_phy_pucch_rssi;
     aurora_invalid_uci_t     ul_phy_invalid_uci;
     uint32_t                 _pad1;
+
+    /* Version 4. MAC scheduler: decision latency histogram, failed allocations, UE reconfigurations, FAPI
+     * ERROR.indications, per-UE delays and counters (sched_ue[], indexed like mac_ue_stats) and the delays pooled over
+     * every sample of every UE (sched_delay[]). All interval values. */
+    uint32_t                sched_latency_hist[AURORA_SCHED_LAT_BINS];
+    aurora_sched_failed_t   sched_failed;
+    uint32_t                sched_ue_reconf;
+    aurora_fapi_err_ind_t   sched_err_ind;
+    aurora_delay_t          sched_delay[AURORA_SCHED_DELAY_KINDS];
+    aurora_sched_ue_stats_t sched_ue[MAX_NO_UEs];
+
+    /* Version 4. DU-high MAC DL slot processing, pooled over the cells of the process: SLOT.indication dequeue to end
+     * of slot (wall), SLOT.indication queueing (dequeue), scheduler, FAPI DL_TTI/TX_Data/UL_TTI request build, gap
+     * between SLOT.indications and RLC pull. duh_cpu_pct = wall time / (slots x slot duration). UL MAC PDU decode. */
+    aurora_lat_t            duh_wall;
+    aurora_lat_t            duh_dequeue;
+    aurora_lat_t            duh_sched;
+    aurora_lat_t            duh_dl_tti;
+    aurora_lat_t            duh_tx_data;
+    aurora_lat_t            duh_ul_tti;
+    aurora_lat_t            duh_slot_ind_gap;
+    aurora_lat_t            duh_rlc_pull;
+    uint32_t                duh_slots;
+    uint32_t                duh_vol_ctxsw;
+    uint32_t                duh_invol_ctxsw;
+    float                   duh_cpu_pct;
+    uint32_t                duh_ul_pdus;
+    aurora_lat_t            duh_ul_decode;
+    uint32_t                _pad2;
+
+    /* Version 5. RLC and PDCP per bearer (indexed like rlc_rb_stats / pdcp_rb_stats) and per process. RLC MAC pull
+     * latency pooled over every pull of every bearer. PDCP CPU percentages summed over the bearers; DL latency = TX
+     * SDU sojourn, UL latency = RX SDU latency, pooled over every SDU of every bearer. All interval values. */
+    aurora_rlc_rb_ext_t     rlc_rb_ext[MAX_NO_UEs][MAX_RBS_PER_UE];
+    aurora_pdcp_rb_ext_t    pdcp_rb_ext[MAX_NO_UEs][MAX_RBS_PER_UE];
+    uint32_t                rlc_pull_lat_hist[AURORA_RLC_PULL_LAT_BINS];
+    uint32_t                rlc_pull_lat_nof;
+    uint32_t                rlc_pull_lat_avg_ns;
+    uint32_t                rlc_pull_lat_max_ns;
+    float                   pdcp_tx_cpu_pct;
+    float                   pdcp_rx_cpu_pct;
+    float                   pdcp_cpu_pct;       /* pdcp_tx_cpu_pct + pdcp_rx_cpu_pct */
+    uint32_t                pdcp_dl_lat_nof;
+    float                   pdcp_dl_lat_avg_us;
+    uint32_t                pdcp_dl_lat_max_us;
+    uint32_t                pdcp_ul_lat_nof;
+    float                   pdcp_ul_lat_avg_us;
+    uint32_t                pdcp_ul_lat_max_us;
+
+    /* Version 6. CU-CP: RRC re-establishments and connection counts, UE measurement reports (last report per UE,
+     * serving-cell quantities pooled over every report of the interval), UEs, served cells of the DUs and AMFs. The
+     * UE, cell and AMF tables are refreshed by the CU-CP once per collection interval. */
+    aurora_rrc_stats_t      rrc;
+    aurora_ue_meas_t        ue_meas[MAX_NO_UEs];
+    aurora_ul_power_t       meas_serving_rsrp;  /* {nof, avg, min, max} in dBm (not dBFS) */
+    aurora_ul_power_t       meas_serving_rsrq;  /* dB */
+    aurora_ul_power_t       meas_serving_sinr;  /* dB */
+    uint32_t                meas_reports;       /* interval: measurement reports */
+    uint32_t                meas_neigh_reports; /* interval: neighbour cell entries over every report */
+    uint32_t                meas_neigh_best_nof;
+    float                   meas_neigh_best_rsrp_avg;      /* mean over reports of the strongest neighbour RSRP */
+    uint32_t                meas_ho_margin_nof;
+    float                   meas_ho_margin_rsrp_avg;       /* mean of strongest neighbour RSRP - serving RSRP */
+    uint32_t                cucp_ue_count;
+    uint32_t                cucp_imeisv_count;  /* distinct masked IMEISVs among the UEs */
+    aurora_cucp_ue_t        cucp_ue[MAX_NO_UEs];
+    uint32_t                cucp_cell_count;
+    uint32_t                _pad3;
+    aurora_cucp_cell_t      cucp_cell[AURORA_MAX_CUCP_CELLS];
+    uint32_t                ngap_amf_count;
+    uint32_t                _pad4;
+    aurora_ngap_amf_t       ngap_amf[AURORA_MAX_AMFS];
+    /* Version 7. L1 FAPI P7 boundary per sector (FAPI sector id = DU cell index). l1_fapi_nof_sectors = highest valid
+     * sector + 1. */
+    uint32_t                l1_fapi_nof_sectors;
+    uint32_t                _pad5;
+    aurora_l1_fapi_sector_t l1_fapi[AURORA_MAX_RC_CELLS];
+    /* Version 8. byte_buffer segment pool of the process (DU-high, CU: MAC/RLC/PDCP/F1/GTP-U), sampled once per
+     * interval, in segments. free is the central cache plus the local cache of the publishing thread; segments held in
+     * the local caches of other worker threads count as used. central_min is the lowest central cache size seen at a
+     * publish since the process started. */
+    uint64_t                bufpool_capacity_segments;
+    uint64_t                bufpool_free_segments_approx;
+    uint64_t                bufpool_central_cache_segments;
+    uint64_t                bufpool_central_cache_min_segments;
+    /* Version 9. Per-UE counters (ue_ext[], indexed like mac_ue_stats) and the HO execution attempts of source DUs
+     * that found no free ho_du[] entry (cumulative). */
+    aurora_ue_ext_t         ue_ext[MAX_NO_UEs];
+    uint32_t                ho_du_overflow;
+    uint32_t                _pad6;
 };
 
 /* One F1AP elementary procedure (request / response) over the collection interval. */

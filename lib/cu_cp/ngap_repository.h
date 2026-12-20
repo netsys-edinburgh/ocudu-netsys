@@ -77,6 +77,18 @@ public:
   // See interface for documentation.
   std::vector<ngap_info> handle_ngap_metrics_report_request() const override;
 
+  /// \brief Calls \c fn with the AMF index and the NGAP metrics report of every NGAP.
+  ///
+  /// Unlike handle_ngap_metrics_report_request(), it does not depend on the NGAP metrics configuration. The NGAP
+  /// counters are cumulative and reading them has no side effect.
+  template <typename Fn>
+  void for_each_ngap_info(Fn&& fn) const
+  {
+    for (const auto& ngap : ngap_db) {
+      fn(ngap.first, ngap.second.ngap->get_metrics_handler().handle_ngap_metrics_report_request());
+    }
+  }
+
   /// Number of UEs managed by the CU-CP.
   size_t get_nof_ngap_ues() const;
 

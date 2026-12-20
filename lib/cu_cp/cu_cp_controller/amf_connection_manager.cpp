@@ -8,6 +8,7 @@
 #include "../routines/amf_connection_setup_routine.h"
 #include "../routines/amf_reconnection_routine.h"
 #include "ocudu/adt/format.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/cu_cp/cu_cp_configuration.h"
 #include "ocudu/ngap/ngap.h"
 #include "ocudu/ran/plmn_identity.h"
@@ -193,6 +194,7 @@ void amf_connection_manager::set_amf_connected(cu_cp_amf_index_t amf_index, bool
   }
 
   amf_connected->second.store(connected, std::memory_order_relaxed);
+  aurora::on_amf_connection(static_cast<unsigned>(amf_index), connected);
 }
 
 bool amf_connection_manager::retry_unconnected_amfs(std::chrono::milliseconds retry_time)

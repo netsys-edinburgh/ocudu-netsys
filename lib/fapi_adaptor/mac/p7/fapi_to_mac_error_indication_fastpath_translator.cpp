@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "fapi_to_mac_error_indication_fastpath_translator.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/fapi/common/error_indication.h"
 #include "ocudu/mac/mac_cell_slot_handler.h"
 
@@ -73,6 +74,10 @@ static mac_cell_slot_handler::error_event to_error_event(fapi::error_code_id cod
 
 void fapi_to_mac_error_indication_fastpath_translator::on_error_indication(const fapi::error_indication& msg)
 {
+  // Counted before the slot check, so that malformed indications are also visible.
+  aurora::on_fapi_error_indication(
+      sector_id, static_cast<unsigned>(msg.error_code), static_cast<unsigned>(msg.message_id));
+
   if (!msg.slot) {
     logger.warning("Invalid slot point when receiving an error indication.");
     return;

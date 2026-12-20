@@ -968,17 +968,80 @@ int aurora_infra_procfs_collect_host_disk(const aurora_infra_config_t *cfg,
     return 0;
 }
 
+/* True if iface starts with one of the comma-separated prefixes ("-" = none). */
+static int nic_name_filtered(const char *iface, const char *filter)
+{
+    if (filter[0] == '\0' || strcmp(filter, "-") == 0)
+        return 0;
+    const char *p = filter;
+    while (*p) {
+        size_t n = strcspn(p, ",");
+        if (n > 0 && strncmp(iface, p, n) == 0)
+            return 1;
+        p += n;
+        if (*p == ',')
+            p++;
+    }
+    return 0;
+}
+
+/* SR-IOV VF (device/physfn) or switchdev VF representor (phys_port_name pfXvfY). */
+static int nic_is_vf(const aurora_infra_config_t *cfg, const char *iface)
+{
+    char path[576], suffix[96], buf[64];
+    snprintf(suffix, sizeof(suffix), "/sys/class/net/%.31s/device/physfn", iface);
+    build_path(path, sizeof(path), cfg->host_sys_prefix, suffix);
+    if (access(path, F_OK) == 0)
+        return 1;
+    snprintf(suffix, sizeof(suffix), "/sys/class/net/%.31s/phys_port_name", iface);
+    build_path(path, sizeof(path), cfg->host_sys_prefix, suffix);
+    if (read_file(path, buf, sizeof(buf)) > 0 && strstr(buf, "vf") != NULL)
+        return 1;
+    return 0;
+}
+
+/* Prints the CSV index-to-interface map to stderr whenever it changes. */
+static void report_host_nic_map(const aurora_host_net_t *net)
+{
+    static char last[AURORA_INFRA_MAX_NICS][32];
+    static uint32_t last_num = UINT32_MAX;
+    int changed = net->num_nics != last_num;
+    for (uint32_t i = 0; i < net->num_nics && !changed; i++)
+        changed = strcmp(last[i], net->nics[i].name) != 0;
+    if (!changed)
+        return;
+    last_num = net->num_nics;
+    for (uint32_t i = 0; i < net->num_nics; i++) {
+        snprintf(last[i], sizeof(last[i]), "%s", net->nics[i].name);
+        fprintf(stderr, "AURORA_INFRA: infra_host_nic%u = %s\n", i, last[i]);
+    }
+}
+
 /* ---------------------------------------------------------------
- * Host Network — /proc/net/dev (host namespace)
+ * Host Network: /proc/1/net/dev (host init network namespace)
+ *
+ * /proc/net is a link to /proc/self/net, the reader's own (pod) namespace;
+ * /proc/1/net/dev under the host /proc mount is the host's. Falls back to
+ * /proc/net/dev when /proc/1/net/dev is unreadable.
  * --------------------------------------------------------------- */
 int aurora_infra_procfs_collect_host_net(const aurora_infra_config_t *cfg,
-                                         aurora_host_net_t *out)
+                                         aurora_host_net_t *dst)
 {
-    char path[512], buf[8192];
+    char path[512], buf[32768];
+    /* Filled locally and copied at the end: the reader's export path reads
+     * the store concurrently and must not see the cleared list while the
+     * procfs files are read. */
+    aurora_host_net_t local;
+    aurora_host_net_t *out = &local;
     memset(out, 0, sizeof(*out));
 
-    build_path(path, sizeof(path), cfg->host_proc_prefix, "/proc/net/dev");
-    if (read_file(path, buf, sizeof(buf)) >= 0) {
+    build_path(path, sizeof(path), cfg->host_proc_prefix, "/proc/1/net/dev");
+    int len = read_file(path, buf, sizeof(buf));
+    if (len < 0) {
+        build_path(path, sizeof(path), cfg->host_proc_prefix, "/proc/net/dev");
+        len = read_file(path, buf, sizeof(buf));
+    }
+    if (len >= 0) {
         char *line = buf;
         int lineno = 0;
         while (line && *line && out->num_nics < AURORA_INFRA_MAX_NICS) {
@@ -994,7 +1057,8 @@ int aurora_infra_procfs_collect_host_net(const aurora_infra_config_t *cfg,
                     memcpy(iface, s, nlen);
                     iface[nlen] = '\0';
 
-                    if (strcmp(iface, "lo") != 0) {
+                    if (strcmp(iface, "lo") != 0 && !nic_name_filtered(iface, cfg->nic_filter) &&
+                        !nic_is_vf(cfg, iface)) {
                         aurora_host_nic_t *nic = &out->nics[out->num_nics];
                         snprintf(nic->name, sizeof(nic->name), "%s", iface);
                         nic->valid = 1;
@@ -1027,6 +1091,8 @@ int aurora_infra_procfs_collect_host_net(const aurora_infra_config_t *cfg,
         }
     }
 
+    report_host_nic_map(out);
+
     /* Conntrack */
     build_path(path, sizeof(path), cfg->host_proc_prefix,
                "/proc/sys/net/netfilter/nf_conntrack_count");
@@ -1041,6 +1107,7 @@ int aurora_infra_procfs_collect_host_net(const aurora_infra_config_t *cfg,
         if (read_u64(path, &v) == 0) out->conntrack_max = (uint32_t)v;
     }
 
+    memcpy(dst, out, sizeof(*dst));
     return 0;
 }
 

@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "mac_dl_metric_handler.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/adt/format.h"
 #include "ocudu/ocudulog/ocudulog.h"
 
@@ -136,6 +137,37 @@ void mac_dl_cell_metric_handler::handle_slot_completion(const slot_measurement& 
   }
   if (consecutive_slot_ind_time_diff != std::chrono::nanoseconds{0}) {
     data.slot_distance.save_sample(sl_tx_no_ext, consecutive_slot_ind_time_diff);
+  }
+
+  if (aurora::is_active()) {
+    aurora::mac_slot_timing t;
+    t.wall    = time_diff;
+    t.dequeue = enqueue_time_diff;
+    t.sched   = meas.sched_tp - meas.start_tp;
+    auto prev = meas.sched_tp;
+    if (meas.dl_tti_req_tp != metric_clock::time_point{}) {
+      t.dl_tti = meas.dl_tti_req_tp - prev;
+      prev     = meas.dl_tti_req_tp;
+      if (meas.tx_data_req_tp != metric_clock::time_point{}) {
+        t.tx_data = meas.tx_data_req_tp - prev;
+        prev      = meas.tx_data_req_tp;
+      }
+    }
+    if (meas.ul_tti_req_tp != metric_clock::time_point{}) {
+      t.ul_tti = meas.ul_tti_req_tp - prev;
+    }
+    if (consecutive_slot_ind_time_diff != std::chrono::nanoseconds{0}) {
+      t.slot_ind_gap = consecutive_slot_ind_time_diff;
+    }
+    if (meas.rlc_pull_ns > std::chrono::nanoseconds{0}) {
+      t.rlc_pull = meas.rlc_pull_ns;
+    }
+    t.slot_duration = slot_duration;
+    if (rusg_diff.has_value()) {
+      t.vol_ctxsw   = static_cast<uint32_t>(rusg_diff.value().vol_ctxt_switch_count);
+      t.invol_ctxsw = static_cast<uint32_t>(rusg_diff.value().invol_ctxt_switch_count);
+    }
+    aurora::on_mac_dl_slot(t);
   }
 
   if (notifier->is_report_required(meas.sl_tx)) {

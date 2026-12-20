@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "mac_to_fapi_fastpath_translator.h"
+#include "ocudu/aurora/aurora.h"
 #include "pdu_translators/csi_rs.h"
 #include "pdu_translators/pdcch.h"
 #include "pdu_translators/pdsch.h"
@@ -22,6 +23,11 @@
 
 using namespace ocudu;
 using namespace fapi_adaptor;
+
+static_assert(std::variant_size_v<decltype(fapi::dl_tti_request_pdu::pdu)> == aurora::fapi_nof_dl_pdu_types,
+              "AURORA DL_TTI.request PDU types differ from the FAPI variant");
+static_assert(std::variant_size_v<decltype(fapi::ul_tti_request_pdu::pdu)> == aurora::fapi_nof_ul_pdu_types,
+              "AURORA UL_TTI.request PDU types differ from the FAPI variant");
 
 mac_to_fapi_fastpath_translator::mac_to_fapi_fastpath_translator(
     const mac_to_fapi_fastpath_translator_config& config,
@@ -176,6 +182,14 @@ void mac_to_fapi_fastpath_translator::on_new_downlink_scheduler_results(const ma
     fapi_logger.debug("Sector#{}: {}", sector_id, msg);
   }
 
+  if (aurora::is_active()) {
+    std::array<uint16_t, aurora::fapi_nof_dl_pdu_types> nof_pdus{};
+    for (const auto& pdu : msg.pdus) {
+      ++nof_pdus[pdu.pdu.index()];
+    }
+    aurora::on_fapi_dl_tti_request(sector_id, nof_pdus);
+  }
+
   // Send the message.
   p7_gateway.send_dl_tti_request(msg);
 
@@ -240,6 +254,14 @@ void mac_to_fapi_fastpath_translator::on_new_downlink_data(const mac_dl_data_res
     fapi_logger.debug("Sector#{}: {}", sector_id, msg);
   }
 
+  if (aurora::is_active()) {
+    uint64_t nof_bytes = 0;
+    for (const auto& pdu : msg.pdus) {
+      nof_bytes += pdu.pdu.get_buffer().size();
+    }
+    aurora::on_fapi_tx_data_request(sector_id, msg.pdus.size(), nof_bytes);
+  }
+
   // Send the message.
   p7_gateway.send_tx_data_request(msg);
 }
@@ -285,6 +307,14 @@ void mac_to_fapi_fastpath_translator::on_new_uplink_scheduler_results(const mac_
     fapi_logger.debug("Sector#{}: {}", sector_id, msg);
   }
 
+  if (aurora::is_active()) {
+    std::array<uint16_t, aurora::fapi_nof_ul_pdu_types> nof_pdus{};
+    for (const auto& pdu : msg.pdus) {
+      ++nof_pdus[pdu.pdu.index()];
+    }
+    aurora::on_fapi_ul_tti_request(sector_id, nof_pdus);
+  }
+
   // Send the message.
   p7_gateway.send_ul_tti_request(msg);
 }
@@ -308,6 +338,8 @@ void mac_to_fapi_fastpath_translator::handle_ul_dci_request(span<const pdcch_ul_
   if (OCUDU_UNLIKELY(fapi_logger.debug.enabled())) {
     fapi_logger.debug("Sector#{}: {}", sector_id, msg);
   }
+
+  aurora::on_fapi_ul_dci_request(sector_id, msg.pdus.size());
 
   // Send the message.
   p7_gateway.send_ul_dci_request(msg);

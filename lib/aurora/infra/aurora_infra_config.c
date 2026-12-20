@@ -34,6 +34,9 @@
 static const uint32_t    aurora_config_infra_interval_ms_default      = 100;
 static const char* const aurora_config_infra_host_proc_prefix_default = "/host";
 static const char* const aurora_config_infra_host_sys_prefix_default  = "/host";
+/* Container and CNI interfaces skipped from the host NIC list. */
+static const char* const aurora_config_infra_nic_filter_default =
+    "veth,cali,kube-,flannel,docker,br-,cni,lxc,tunl,vxlan,genev,tap,virbr";
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -77,6 +80,8 @@ static int str_is_yes(const char *s)
  *   --infra-disk-interval <ms>
  *   --infra-host-interval <ms>
  *   --infra-gpu-interval <ms>
+ *   --infra-nics <if|bdf>[,...]     (env AURORA_INFRA_NICS)
+ *   --infra-nic-filter <prefix>[,...]  ("-" = none, env AURORA_INFRA_NIC_FILTER)
  * --------------------------------------------------------------- */
 int aurora_infra_parse_cli(aurora_infra_config_t *cfg, int argc, char **argv)
 {
@@ -132,6 +137,12 @@ int aurora_infra_parse_cli(aurora_infra_config_t *cfg, int argc, char **argv)
         } else if (!strcmp(argv[i], "--infra-gpu-interval") && i + 1 < argc) {
             cfg->intervals.gpu_interval_ms = parse_ms(argv[++i]);
             consumed += 2;
+        } else if (!strcmp(argv[i], "--infra-nics") && i + 1 < argc) {
+            snprintf(cfg->ethtool_nics, AURORA_INFRA_PATH_LEN, "%s", argv[++i]);
+            consumed += 2;
+        } else if (!strcmp(argv[i], "--infra-nic-filter") && i + 1 < argc) {
+            snprintf(cfg->nic_filter, AURORA_INFRA_PATH_LEN, "%s", argv[++i]);
+            consumed += 2;
         } else if (!strcmp(argv[i], "--infra-backend") && i + 1 < argc) {
             const char *b = argv[++i];
             if      (!strcmp(b, "ebpf"))   cfg->backend = AURORA_INFRA_BACKEND_EBPF;
@@ -158,5 +169,9 @@ aurora_infra_config_t aurora_infra_default_config(void)
             AURORA_INFRA_PATH_LEN - 1);
     strncpy(cfg.host_sys_prefix, aurora_config_infra_host_sys_prefix_default,
             AURORA_INFRA_PATH_LEN - 1);
+    const char *nics   = getenv("AURORA_INFRA_NICS");
+    const char *filter = getenv("AURORA_INFRA_NIC_FILTER");
+    snprintf(cfg.ethtool_nics, AURORA_INFRA_PATH_LEN, "%s", nics ? nics : "");
+    snprintf(cfg.nic_filter, AURORA_INFRA_PATH_LEN, "%s", filter ? filter : aurora_config_infra_nic_filter_default);
     return cfg;
 }

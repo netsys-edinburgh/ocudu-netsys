@@ -99,7 +99,9 @@ endif ()
 set(AURORA_INFRA_SOURCES
         infra/aurora_infra.c
         infra/aurora_infra_config.c
-        infra/aurora_infra_procfs.c)
+        infra/aurora_infra_procfs.c
+        infra/aurora_infra_power.c
+        infra/aurora_infra_ethtool.c)
 if (AURORA_EBPF_AVAILABLE)
     aurora_bpf_skeleton(aurora_infra_ebpf ${CMAKE_CURRENT_SOURCE_DIR}/infra aurora_infra_bpf_skel)
     list(APPEND AURORA_INFRA_SOURCES infra/aurora_infra_ebpf.c)
@@ -125,9 +127,9 @@ target_include_directories(ocudu_aurora_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(ocudu_aurora_common PUBLIC ocudu_aurora_thread)
 
 # --- Core: hooks, publisher, lifecycle ---
-add_library(ocudu_aurora STATIC aurora_hooks.cpp aurora_publish.cpp aurora_lifecycle.cpp)
+add_library(ocudu_aurora STATIC aurora_hooks.cpp aurora_publish.cpp aurora_bufpool.cpp aurora_lifecycle.cpp)
 target_include_directories(ocudu_aurora PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ocudu_aurora PUBLIC ocudu_aurora_common ocudu_aurora_anomaly Threads::Threads)
+target_link_libraries(ocudu_aurora PUBLIC ocudu_aurora_common ocudu_aurora_anomaly ocudu_support Threads::Threads)
 
 # --- E3 interface: AURORA_KPM service model (always built) and the ZeroMQ E3 agent (built when ZeroMQ is found) ---
 add_library(ocudu_aurora_e3sm STATIC e3/aurora_e3_sm.cpp)

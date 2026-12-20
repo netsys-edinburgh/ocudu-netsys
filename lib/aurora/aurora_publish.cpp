@@ -11,6 +11,7 @@
 
 #include "aurora_state.h"
 #include "anomaly/anomaly_module.h"
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -195,7 +196,111 @@ struct ue_totals {
   };
   db_pool              pusch_rsrp, pusch_rssi, pucch_rsrp, pucch_rssi;
   aurora_invalid_uci_t invalid_uci{};
+  // Scheduler delays pooled over every sample of every UE (us).
+  struct delay_pool {
+    uint64_t n = 0, sum_us = 0;
+    uint32_t max_us = 0;
+  };
+  std::array<delay_pool, AURORA_SCHED_DELAY_KINDS> sched_delay;
 };
+
+static_assert(static_cast<unsigned>(sched_delay::nof_kinds) == AURORA_SCHED_DELAY_KINDS, "sched delay kinds differ");
+static_assert(sched_lat_hist_bins == AURORA_SCHED_LAT_BINS, "sched latency histogram bins differ");
+static_assert(sched_lat_hist_bin_width.count() == AURORA_SCHED_LAT_BIN_US, "sched latency histogram bin width differs");
+
+/// Moves one interval of the per-UE scheduler delays into `o` (ms) and adds them to the cell pool.
+void publish_sched_delays(aurora_sched_ue_stats_t& o, mac_ue_acc& u, ue_totals& t)
+{
+  for (unsigned k = 0; k != AURORA_SCHED_DELAY_KINDS; ++k) {
+    stat_acc& a   = u.sched_delay_us[k];
+    uint32_t  mx  = take(a.max_val);
+    take(a.min_val, u32_max);
+    uint64_t  sum = take(a.sum);
+    uint32_t  n   = take(a.count);
+    o.delay[k]    = aurora_delay_t{};
+    if (n == 0) {
+      continue;
+    }
+    o.delay[k].nof    = n;
+    o.delay[k].avg_ms = float(double(sum) / n / 1000.0);
+    o.delay[k].max_ms = float(mx) / 1000.0F;
+    t.sched_delay[k].n += n;
+    t.sched_delay[k].sum_us += sum;
+    t.sched_delay[k].max_us = std::max(t.sched_delay[k].max_us, mx);
+  }
+}
+
+void publish_sched_cell(aurora_metrics_ext& x, global_state& st, const ue_totals& t)
+{
+  for (unsigned k = 0; k != AURORA_SCHED_DELAY_KINDS; ++k) {
+    const ue_totals::delay_pool& p = t.sched_delay[k];
+    x.sched_delay[k]               = aurora_delay_t{};
+    if (p.n != 0) {
+      x.sched_delay[k].nof    = uint32_t(std::min<uint64_t>(p.n, u32_max));
+      x.sched_delay[k].avg_ms = float(double(p.sum_us) / double(p.n) / 1000.0);
+      x.sched_delay[k].max_ms = float(p.max_us) / 1000.0F;
+    }
+  }
+  for (unsigned i = 0; i != AURORA_SCHED_LAT_BINS; ++i) {
+    x.sched_latency_hist[i] = take(st.sched_lat_hist[i]);
+  }
+  x.sched_failed.dl_pdcch        = take(st.failed_dl_pdcch);
+  x.sched_failed.ul_pdcch        = take(st.failed_ul_pdcch);
+  x.sched_failed.common_dl_pdcch = take(st.failed_common_dl_pdcch);
+  x.sched_failed.common_ul_pdcch = take(st.failed_common_ul_pdcch);
+  x.sched_failed.uci             = take(st.failed_uci);
+  x.sched_failed.fallback_uci    = take(st.failed_fallback_uci);
+  x.sched_ue_reconf              = take(st.ue_reconf);
+  x.sched_err_ind.total          = take(st.fapi_err_total);
+  for (unsigned i = 0; i != AURORA_FAPI_ERR_CODES; ++i) {
+    x.sched_err_ind.by_code[i] = take(st.fapi_err_code[i]);
+  }
+  for (unsigned i = 0; i != AURORA_FAPI_ERR_MSGS; ++i) {
+    x.sched_err_ind.by_msg[i] = take(st.fapi_err_msg[i]);
+  }
+}
+
+/// Moves one interval of a ns latency accumulator into `out` (us).
+aurora_lat_t drain_lat(stat_acc& a)
+{
+  aurora_lat_t out{};
+  uint32_t     mx  = take(a.max_val);
+  uint32_t     mn  = take(a.min_val, u32_max);
+  uint64_t     sum = take(a.sum);
+  uint32_t     n   = take(a.count);
+  if (n == 0) {
+    return out;
+  }
+  out.nof    = n;
+  out.avg_us = float(double(sum) / n / 1000.0);
+  // A hook racing with the drain can leave min unset for a counted sample; fall back to the mean.
+  out.min_us = mn != u32_max ? float(mn) / 1000.0F : out.avg_us;
+  out.max_us = float(mx) / 1000.0F;
+  return out;
+}
+
+void publish_du_high(aurora_metrics_ext& x, global_state& st)
+{
+  // Keep the wall-clock sum before it is converted: the CPU usage needs it at full resolution.
+  uint64_t wall_sum_ns = get(st.duh_lat_ns[duh_wall].sum);
+  x.duh_wall           = drain_lat(st.duh_lat_ns[duh_wall]);
+  x.duh_dequeue        = drain_lat(st.duh_lat_ns[duh_dequeue]);
+  x.duh_sched          = drain_lat(st.duh_lat_ns[duh_sched]);
+  x.duh_dl_tti         = drain_lat(st.duh_lat_ns[duh_dl_tti]);
+  x.duh_tx_data        = drain_lat(st.duh_lat_ns[duh_tx_data]);
+  x.duh_ul_tti         = drain_lat(st.duh_lat_ns[duh_ul_tti]);
+  x.duh_slot_ind_gap   = drain_lat(st.duh_lat_ns[duh_slot_ind_gap]);
+  x.duh_rlc_pull       = drain_lat(st.duh_lat_ns[duh_rlc_pull]);
+  x.duh_slots          = x.duh_wall.nof;
+  x.duh_vol_ctxsw      = take(st.duh_vol_ctxsw);
+  x.duh_invol_ctxsw    = take(st.duh_invol_ctxsw);
+  uint64_t slot_dur_ns = get(st.duh_slot_dur_ns);
+  x.duh_cpu_pct        = (x.duh_slots != 0 && slot_dur_ns != 0)
+                             ? float(100.0 * double(wall_sum_ns) / (double(x.duh_slots) * double(slot_dur_ns)))
+                             : 0.0F;
+  x.duh_ul_decode      = drain_lat(st.mac_ul_decode_ns);
+  x.duh_ul_pdus        = x.duh_ul_decode.nof;
+}
 
 /// Moves one interval of a dB accumulator into `out` (dB) and adds it to the cell pool.
 void drain_db(db_acc& a, aurora_ul_power_t& out, ue_totals::db_pool& pool)
@@ -218,6 +323,104 @@ void drain_db(db_acc& a, aurora_ul_power_t& out, ue_totals::db_pool& pool)
   pool.sum_mdb += sum;
   pool.min_mdb = std::min(pool.min_mdb, int32_t(out.min * 1000.0F));
   pool.max_mdb = std::max(pool.max_mdb, int32_t(out.max * 1000.0F));
+}
+
+static_assert(sizeof(aurora_l1_fapi_sector_t) % 8 == 0, "aurora_l1_fapi_sector_t must keep 8-byte alignment");
+static_assert(fapi_nof_dl_pdu_types == AURORA_L1_FAPI_DL_PDU_TYPES, "DL PDU types differ between hooks and SHM");
+static_assert(fapi_nof_ul_pdu_types == AURORA_L1_FAPI_UL_PDU_TYPES, "UL PDU types differ between hooks and SHM");
+
+/// Moves one interval of a dB accumulator into `out` (dB).
+aurora_ul_power_t drain_db(db_acc& a)
+{
+  aurora_ul_power_t  out{};
+  ue_totals::db_pool unused;
+  drain_db(a, out, unused);
+  return out;
+}
+
+/// Moves one interval of a plain stat accumulator into (nof, avg, min, max). min falls back to avg on a drain race.
+struct fapi_stat {
+  uint32_t nof = 0;
+  float    avg = 0;
+  uint32_t min = 0;
+  uint32_t max = 0;
+};
+fapi_stat drain_fapi_stat(stat_acc& a)
+{
+  fapi_stat out;
+  uint32_t     mx  = take(a.max_val);
+  uint32_t     mn  = take(a.min_val, u32_max);
+  uint64_t     sum = take(a.sum);
+  uint32_t     n   = take(a.count);
+  if (n == 0) {
+    return out;
+  }
+  out.nof = n;
+  out.avg = float(double(sum) / n);
+  out.min = mn != u32_max ? mn : uint32_t(out.avg);
+  out.max = mx;
+  return out;
+}
+
+void publish_l1_fapi(aurora_metrics_ext& x, global_state& st)
+{
+  x.l1_fapi_nof_sectors = 0;
+  for (unsigned i = 0; i != max_rc_cells; ++i) {
+    fapi_sector_acc&         f = st.fapi_sectors[i];
+    aurora_l1_fapi_sector_t& o = x.l1_fapi[i];
+    o                          = aurora_l1_fapi_sector_t{};
+    o.valid                    = get(f.valid);
+    if (o.valid == 0) {
+      continue;
+    }
+    x.l1_fapi_nof_sectors = i + 1;
+    o.numerology          = get(f.numerology);
+    o.slot_ind            = take(f.slot_ind);
+    o.slot_missed         = take(f.slot_missed);
+    o.slot_non_advancing  = take(f.slot_non_advancing);
+    fapi_stat iv        = drain_fapi_stat(f.slot_interval_ns);
+    o.slot_interval_min_ns = iv.min;
+    o.slot_interval_max_ns = iv.max;
+    o.slot_interval_avg_ns = iv.avg;
+    fapi_stat jt        = drain_fapi_stat(f.slot_jitter_ns);
+    o.slot_jitter_avg_ns   = jt.avg;
+    o.slot_jitter_max_ns   = jt.max;
+    o.dl_tti_req           = take(f.dl_tti_req);
+    o.ul_tti_req           = take(f.ul_tti_req);
+    o.ul_dci_req           = take(f.ul_dci_req);
+    o.tx_data_req          = take(f.tx_data_req);
+    for (unsigned k = 0; k != AURORA_L1_FAPI_DL_PDU_TYPES; ++k) {
+      o.dl_pdus[k] = take(f.dl_pdus[k]);
+    }
+    for (unsigned k = 0; k != AURORA_L1_FAPI_UL_PDU_TYPES; ++k) {
+      o.ul_pdus[k] = take(f.ul_pdus[k]);
+    }
+    o.ul_dci_pdcch    = take(f.ul_dci_pdcch);
+    o.tx_data_pdus    = take(f.tx_data_pdus);
+    o.tx_data_bytes   = take(f.tx_data_bytes);
+    o.rx_data_ind     = take(f.rx_data_ind);
+    o.rx_data_empty   = take(f.rx_data_empty);
+    o.rx_data_bytes   = take(f.rx_data_bytes);
+    o.crc_ind         = take(f.crc_ind);
+    o.crc_ko          = take(f.crc_ko);
+    for (unsigned k = 0; k != AURORA_L1_FAPI_UCI_KINDS; ++k) {
+      o.uci_ind[k] = take(f.uci_ind[k]);
+    }
+    o.srs_ind         = take(f.srs_ind);
+    o.rach_ind        = take(f.rach_ind);
+    o.prach_preambles = take(f.prach_preambles);
+    o.prach_pwr       = drain_db(f.prach_pwr);
+    o.prach_rssi      = drain_db(f.prach_rssi);
+    o.prach_snr       = drain_db(f.prach_snr);
+    fapi_stat ta   = drain_fapi_stat(f.prach_ta_tc);
+    o.prach_ta_avg_tc = ta.avg;
+    o.prach_ta_max_tc = ta.max;
+    fapi_stat lag   = drain_fapi_stat(f.ul_lag_slots);
+    o.ul_lag_nof       = lag.nof;
+    o.ul_lag_avg_slots = lag.avg;
+    o.ul_lag_max_slots = lag.max;
+    o.err_ind          = take(f.err_ind);
+  }
 }
 
 void publish_ul_phy_ue(aurora_ul_phy_ue_stats_t& o, mac_ue_acc& u, uint32_t rnti, ue_totals& t)
@@ -267,10 +470,14 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
 
   aurora_csi_ue_stats_t&    csi    = m.ext.csi[slot];
   aurora_ul_phy_ue_stats_t& ul_phy = m.ext.ul_phy[slot];
+  aurora_sched_ue_stats_t&  sched  = m.ext.sched_ue[slot];
+  aurora_ue_ext_t&          ux     = m.ext.ue_ext[slot];
   if (!get(u.active)) {
     std::memset(&o, 0, sizeof(o));
     std::memset(&csi, 0, sizeof(csi));
     std::memset(&ul_phy, 0, sizeof(ul_phy));
+    std::memset(&sched, 0, sizeof(sched));
+    std::memset(&ux, 0, sizeof(ux));
     return;
   }
   if (take(u.reset_starvation, false)) {
@@ -292,6 +499,10 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
 
   // OCUDU extension: UL L1 measurements.
   publish_ul_phy_ue(ul_phy, u, o.rnti, t);
+
+  // OCUDU extension: scheduler delays.
+  sched.rnti = o.rnti;
+  publish_sched_delays(sched, u, t);
 
   o.dl_aggr_tbs        = take(u.dl_tbs);
   o.ul_aggr_tbs        = take(u.ul_tbs);
@@ -333,6 +544,12 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
   uint32_t dl_ok = take(u.dl_ok), dl_nok = take(u.dl_nok), ul_ok = take(u.ul_ok), ul_nok = take(u.ul_nok);
   o.dl_bler = (dl_ok + dl_nok) != 0 ? float(dl_nok) / float(dl_ok + dl_nok) : 0.0F;
   o.ul_bler = (ul_ok + ul_nok) != 0 ? float(ul_nok) / float(ul_ok + ul_nok) : 0.0F;
+  sched.dl_harq_ack  = dl_ok;
+  sched.dl_harq_nack = dl_nok;
+  sched.ul_crc_ok    = ul_ok;
+  sched.ul_crc_nok   = ul_nok;
+  ux.rnti            = o.rnti;
+  ux.dl_harq_dtx     = take(u.dl_dtx);
 
   o.pusch_snr       = get(u.pusch_snr);
   o.pucch_snr       = get(u.pucch_snr);
@@ -397,6 +614,20 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
   t.ri_max = std::max<uint32_t>(t.ri_max, o.ri);
   t.ri_sum += o.ri;
   int32_t ta_v = get(u.ta_update), srs_ta_v = get(u.srs_ta), pucch_ta_v = get(u.pucch_ta);
+  sched.ta_tc       = ta_v;
+  sched.srs_ta_tc   = srs_ta_v;
+  sched.pucch_ta_tc = pucch_ta_v;
+  uint64_t bo = 0, bo_srb = 0;
+  for (unsigned lcid = 0; lcid != max_lcids; ++lcid) {
+    uint32_t v = get(u.dl_bo[lcid]);
+    bo += v;
+    // LCIDs 0..2 are SRB0..SRB2, as per TS 38.321, Table 6.2.1-1.
+    if (lcid <= 2) {
+      bo_srb += v;
+    }
+  }
+  sched.dl_bo_bytes     = uint32_t(std::min<uint64_t>(bo, u32_max));
+  sched.dl_bo_srb_bytes = uint32_t(std::min<uint64_t>(bo_srb, u32_max));
   t.ta_min = std::min(t.ta_min, ta_v);
   t.ta_max = std::max(t.ta_max, ta_v);
   t.ta_sum += float(ta_v);
@@ -419,6 +650,29 @@ void publish_mac_ue(aurora_metrics& m, mac_ue_acc& u, unsigned slot, ue_totals& 
   (void)interval_ms;
 }
 
+/// Interval count, mean and maximum of a sum_max_acc, reset for the next interval.
+struct sum_max_sample {
+  uint32_t nof = 0;
+  uint64_t sum = 0;
+  uint64_t max = 0;
+
+  explicit sum_max_sample(sum_max_acc& a) : nof(take(a.count)), sum(take(a.sum)), max(take(a.max_val)) {}
+  uint32_t avg_u32() const { return nof != 0 ? uint32_t(std::min<uint64_t>(sum / nof, u32_max)) : 0; }
+  float    avg_f() const { return nof != 0 ? float(double(sum) / nof) : 0.0F; }
+  uint32_t max_u32() const { return uint32_t(std::min<uint64_t>(max, u32_max)); }
+};
+
+void publish_rlc_cell(aurora_metrics_ext& x, global_state& st)
+{
+  for (unsigned i = 0; i != AURORA_RLC_PULL_LAT_BINS; ++i) {
+    x.rlc_pull_lat_hist[i] = take(st.rlc_pull_hist[i]);
+  }
+  sum_max_sample pull(st.rlc_pull_ns);
+  x.rlc_pull_lat_nof    = pull.nof;
+  x.rlc_pull_lat_avg_ns = pull.avg_u32();
+  x.rlc_pull_lat_max_ns = pull.max_u32();
+}
+
 void publish_rlc(aurora_metrics& m, global_state& st)
 {
   for (unsigned ue = 0; ue != max_nof_ues; ++ue) {
@@ -427,8 +681,10 @@ void publish_rlc(aurora_metrics& m, global_state& st)
     for (unsigned rb = 0; rb != max_rbs_per_ue; ++rb) {
       rlc_bearer_acc&                  a = st.rlc[ue][rb];
       aurora_rlc_radio_bearer_stats_t& o = m.rlc_rb_stats[ue][rb];
+      aurora_rlc_rb_ext_t&             e = m.ext.rlc_rb_ext[ue][rb];
       if (!get(a.active)) {
         std::memset(&o, 0, sizeof(o));
+        std::memset(&e, 0, sizeof(e));
         continue;
       }
       auto c = [&a](rlc_counter x) { return take(a.c[static_cast<unsigned>(x)]); };
@@ -460,18 +716,73 @@ void publish_rlc(aurora_metrics& m, global_state& st)
       o.retransmit_list_depth  = uint16_t(g(rlc_gauge::retransmit_list_depth));
       o.pdcp_rlc_q_depth       = g(rlc_gauge::tx_sdu_queue_depth);
       o.rlc_pdcp_q_depth       = g(rlc_gauge::rx_sdu_queue_depth);
+
+      e.rnti                    = ue_key;
+      e.tx_sdu_dropped          = uint32_t(c(rlc_counter::tx_sdu_dropped));
+      e.tx_sdu_discarded        = uint32_t(c(rlc_counter::tx_sdu_discarded));
+      e.tx_sdu_discard_failures = uint32_t(c(rlc_counter::tx_sdu_discard_failures));
+      e.rx_pdu_malformed        = uint32_t(c(rlc_counter::rxpdu_malformed_pkts));
+      sum_max_sample tx_lat(a.tx_sdu_lat_us);
+      e.tx_sdu_lat_nof    = tx_lat.nof;
+      e.tx_sdu_lat_avg_us = tx_lat.avg_u32();
+      e.tx_sdu_lat_max_us = tx_lat.max_u32();
+      sum_max_sample pull(a.pull_lat_ns);
+      e.tx_pull_lat_nof    = pull.nof;
+      e.tx_pull_lat_avg_ns = pull.avg_u32();
+      e.tx_pull_lat_max_ns = pull.max_u32();
+      sum_max_sample rx_lat(a.rx_sdu_lat_us);
+      e.rx_sdu_lat_nof    = rx_lat.nof;
+      e.rx_sdu_lat_avg_us = rx_lat.avg_u32();
+      e.rx_sdu_lat_max_us = rx_lat.max_u32();
     }
   }
+  publish_rlc_cell(m.ext, st);
 }
 
-void publish_pdcp(aurora_metrics& m, global_state& st, uint64_t& tx_sdu_bytes, uint64_t& rx_sdu_bytes)
+/// Returns the share of the collection interval spent on \p busy_ns, in percent of one core.
+float cpu_pct(uint64_t busy_ns, unsigned interval_ms)
 {
+  return interval_ms != 0 ? float(double(busy_ns) * 100.0 / (double(interval_ms) * 1.0e6)) : 0.0F;
+}
+
+/// PDCP totals of the interval over the bearers: DRB SDU bytes (DRB.PdcpSduBitrate KPMs), crypto time, SDU latencies.
+struct pdcp_totals {
+  uint64_t drb_tx_sdu_bytes = 0;
+  uint64_t drb_rx_sdu_bytes = 0;
+  uint64_t tx_proc_ns       = 0;
+  uint64_t rx_proc_ns       = 0;
+  uint32_t dl_lat_nof       = 0;
+  uint64_t dl_lat_sum_ns    = 0;
+  uint64_t dl_lat_max_ns    = 0;
+  uint32_t ul_lat_nof       = 0;
+  uint64_t ul_lat_sum_ns    = 0;
+  uint64_t ul_lat_max_ns    = 0;
+};
+
+void publish_pdcp_cell(aurora_metrics_ext& x, const pdcp_totals& t, unsigned interval_ms)
+{
+  x.pdcp_tx_cpu_pct    = cpu_pct(t.tx_proc_ns, interval_ms);
+  x.pdcp_rx_cpu_pct    = cpu_pct(t.rx_proc_ns, interval_ms);
+  x.pdcp_cpu_pct       = x.pdcp_tx_cpu_pct + x.pdcp_rx_cpu_pct;
+  x.pdcp_dl_lat_nof    = t.dl_lat_nof;
+  x.pdcp_dl_lat_avg_us = t.dl_lat_nof != 0 ? float(double(t.dl_lat_sum_ns) / t.dl_lat_nof / 1000.0) : 0.0F;
+  x.pdcp_dl_lat_max_us = uint32_t(std::min<uint64_t>(t.dl_lat_max_ns / 1000U, u32_max));
+  x.pdcp_ul_lat_nof    = t.ul_lat_nof;
+  x.pdcp_ul_lat_avg_us = t.ul_lat_nof != 0 ? float(double(t.ul_lat_sum_ns) / t.ul_lat_nof / 1000.0) : 0.0F;
+  x.pdcp_ul_lat_max_us = uint32_t(std::min<uint64_t>(t.ul_lat_max_ns / 1000U, u32_max));
+}
+
+void publish_pdcp(aurora_metrics& m, global_state& st, pdcp_totals& t)
+{
+  const unsigned interval_ms = unsigned(st.cfg.collection_interval.count());
   for (unsigned ue = 0; ue != max_nof_ues; ++ue) {
     for (unsigned rb = 0; rb != max_rbs_per_ue; ++rb) {
       pdcp_bearer_acc&                  a = st.pdcp[ue][rb];
       aurora_pdcp_radio_bearer_stats_t& o = m.pdcp_rb_stats[ue][rb];
+      aurora_pdcp_rb_ext_t&             e = m.ext.pdcp_rb_ext[ue][rb];
       if (!get(a.active)) {
         std::memset(&o, 0, sizeof(o));
+        std::memset(&e, 0, sizeof(e));
         continue;
       }
       auto c            = [&a](pdcp_counter x) { return take(a.c[static_cast<unsigned>(x)]); };
@@ -498,10 +809,41 @@ void publish_pdcp(aurora_metrics& m, global_state& st, uint64_t& tx_sdu_bytes, u
       o.tx_proc_latency_us = uint32_t(avg_proc_ns / 1000U);
       // OAI: always 0 (no PDCP TX queue). OCUDU queues SDUs in the crypto / UE executors.
       o.txsdu_wt_us = avg_soj_ns > avg_proc_ns ? uint32_t((avg_soj_ns - avg_proc_ns) / 1000U) : 0;
-      tx_sdu_bytes += o.txsdu_bytes;
-      rx_sdu_bytes += o.rxsdu_bytes;
+
+      uint64_t       soj_max = take(a.sojourn_max_ns);
+      sum_max_sample rx_proc(a.rx_proc_ns);
+      sum_max_sample rx_soj(a.rx_sojourn_ns);
+      e.rnti                = o.rnti;
+      e.tx_cpu_pct          = cpu_pct(lat, interval_ms);
+      e.rx_cpu_pct          = cpu_pct(rx_proc.sum, interval_ms);
+      e.tx_proc_nof         = n;
+      e.tx_proc_avg_ns      = n != 0 ? float(double(lat) / n) : 0.0F;
+      e.rx_proc_nof         = rx_proc.nof;
+      e.rx_proc_avg_ns      = rx_proc.avg_f();
+      e.rx_sdu_lat_nof      = rx_soj.nof;
+      e.rx_sdu_lat_avg_us   = rx_soj.avg_f() / 1000.0F;
+      e.rx_sdu_lat_max_us   = uint32_t(std::min<uint64_t>(rx_soj.max / 1000U, u32_max));
+      e.tx_sdu_lat_max_us   = uint32_t(std::min<uint64_t>(soj_max / 1000U, u32_max));
+      e.rx_integrity_failed = uint32_t(c(pdcp_counter::rx_integrity_failed));
+      e.tx_sdu_lat_nof      = ns;
+      e.tx_sdu_lat_avg_us   = ns != 0 ? float(double(soj) / ns / 1000.0) : 0.0F;
+
+      // DRB.PdcpSduBitrateDl/Ul count user-plane bytes only.
+      if (rb >= first_drb_rb_index) {
+        t.drb_tx_sdu_bytes += o.txsdu_bytes;
+        t.drb_rx_sdu_bytes += o.rxsdu_bytes;
+      }
+      t.tx_proc_ns += lat;
+      t.rx_proc_ns += rx_proc.sum;
+      t.dl_lat_nof += ns;
+      t.dl_lat_sum_ns += soj;
+      t.dl_lat_max_ns = std::max(t.dl_lat_max_ns, soj_max);
+      t.ul_lat_nof += rx_soj.nof;
+      t.ul_lat_sum_ns += rx_soj.sum;
+      t.ul_lat_max_ns = std::max(t.ul_lat_max_ns, rx_soj.max);
     }
   }
+  publish_pdcp_cell(m.ext, t, interval_ms);
 }
 
 void publish_gtp(aurora_metrics& m, global_state& st)
@@ -626,8 +968,12 @@ void publish_aggregates(aurora_metrics& m,
   set_kpm(k[5], 6, "RRU.PrbUsedDl", true, 0, dl_slots != 0 ? double(t.dl_prbs) / dl_slots : 0);
   set_kpm(k[6], 7, "RRU.PrbUsedUl", true, 0, ul_slots != 0 ? double(t.ul_prbs) / ul_slots : 0);
   set_kpm(k[7], 8, "CARR.AverageCQI", true, 0, n != 0 ? double(t.csi_sum) / n : 0);
-  set_kpm(k[8], 9, "DRB.PdcpSduBitrateDl", false, pdcp_tx_sdu_bytes, 0);
-  set_kpm(k[9], 10, "DRB.PdcpSduBitrateUl", false, pdcp_rx_sdu_bytes, 0);
+  // kbit/s over the DRBs: bytes per ms times 8. OAI published the byte count of the interval.
+  const double interval_ms = double(st.cfg.collection_interval.count());
+  const double dl_kbps     = interval_ms > 0 ? double(pdcp_tx_sdu_bytes) * 8.0 / interval_ms : 0;
+  const double ul_kbps     = interval_ms > 0 ? double(pdcp_rx_sdu_bytes) * 8.0 / interval_ms : 0;
+  set_kpm(k[8], 9, "DRB.PdcpSduBitrateDl", true, 0, dl_kbps);
+  set_kpm(k[9], 10, "DRB.PdcpSduBitrateUl", true, 0, ul_kbps);
   set_kpm(k[10], 11, "L1M.UL-sinrAvg", true, 0, sinr_avg);
   set_kpm(k[11], 12, "L1M.DL-rsrpAvg", true, 0, rsrp_avg);
   set_kpm(k[12], 13, "DRB.RlcPacketDropRateDl", true, 0, rlc_tx != 0 ? double(rlc_dd) / double(rlc_tx) : 0);
@@ -688,7 +1034,148 @@ void publish_handover_ext(aurora_metrics_ext& x, global_state& st)
   x.ho_prep_success        = take(st.ho_prep_success);
   x.ho_prep_attempts_total = get(st.ho_prep_attempts_total);
   x.ho_prep_success_total  = get(st.ho_prep_success_total);
+  x.ho_du_overflow         = get(st.ho_du_overflow);
 }
+
+void publish_rrc_ext(aurora_metrics_ext& x, global_state& st, uint64_t now_ns)
+{
+  rrc_acc&                    r = st.rrc;
+  aurora_rrc_stats_t&         o = x.rrc;
+  std::lock_guard<std::mutex> lock(r.mutex);
+  o.reest_attempts                     = r.reest[0];
+  o.reest_success_with_ue_ctx          = r.reest[1];
+  o.reest_success_without_ue_ctx       = r.reest[2];
+  o.reest_attempts_total               = r.reest_total[0];
+  o.reest_success_with_ue_ctx_total    = r.reest_total[1];
+  o.reest_success_without_ue_ctx_total = r.reest_total[2];
+  r.reest                              = {};
+
+  r.close_segment(now_ns);
+  const double span_ns = now_ns > r.iv_start_ns ? double(now_ns - r.iv_start_ns) : 0.0;
+  o.conn_cur           = uint32_t(r.conn_cur);
+  o.inactive_cur       = uint32_t(r.inactive_cur);
+  o.conn_max           = r.conn_max;
+  o.inactive_max       = r.inactive_max;
+  o.conn_mean          = span_ns > 0 ? float(r.conn_area / span_ns) : float(r.conn_cur);
+  o.inactive_mean      = span_ns > 0 ? float(r.inactive_area / span_ns) : float(r.inactive_cur);
+  // The next interval starts with the current counts.
+  r.conn_area = r.inactive_area = 0;
+  r.iv_start_ns                 = now_ns;
+  r.conn_max                    = uint32_t(r.conn_cur);
+  r.inactive_max                = uint32_t(r.inactive_cur);
+}
+
+void drain_meas_pool(meas_pool& p, aurora_ul_power_t& out)
+{
+  out = aurora_ul_power_t{};
+  if (p.n != 0) {
+    out.nof = p.n;
+    out.avg = float(p.sum / p.n);
+    out.min = p.min;
+    out.max = p.max;
+  }
+  p = meas_pool{};
+}
+
+void publish_meas_ext(aurora_metrics_ext& x, global_state& st)
+{
+  meas_acc&                   a = st.meas;
+  std::lock_guard<std::mutex> lock(a.mutex);
+  for (unsigned i = 0; i != max_nof_ues; ++i) {
+    ue_meas_slot& u = a.ues[i];
+    if (!u.valid) {
+      x.ue_meas[i] = aurora_ue_meas_t{};
+      continue;
+    }
+    x.ue_meas[i]             = u.last;
+    x.ue_meas[i].nof_reports = u.nof_reports;
+    u.nof_reports            = 0;
+  }
+  drain_meas_pool(a.serving_rsrp, x.meas_serving_rsrp);
+  drain_meas_pool(a.serving_rsrq, x.meas_serving_rsrq);
+  drain_meas_pool(a.serving_sinr, x.meas_serving_sinr);
+  aurora_ul_power_t best, margin;
+  drain_meas_pool(a.neigh_best_rsrp, best);
+  drain_meas_pool(a.ho_margin_rsrp, margin);
+  x.meas_neigh_best_nof      = best.nof;
+  x.meas_neigh_best_rsrp_avg = best.avg;
+  x.meas_ho_margin_nof       = margin.nof;
+  x.meas_ho_margin_rsrp_avg  = margin.avg;
+  x.meas_reports             = a.reports;
+  x.meas_neigh_reports       = a.neigh_reports;
+  a.reports = a.neigh_reports = 0;
+}
+
+/// Interval increase of a cumulative counter; a counter that went down (AMF context recreated) restarts from 0.
+uint32_t delta(uint32_t total, uint32_t prev)
+{
+  return total >= prev ? total - prev : total;
+}
+
+void publish_cucp_ext(aurora_metrics_ext& x, global_state& st)
+{
+  cucp_acc&                   c = st.cucp;
+  std::lock_guard<std::mutex> lock(c.mutex);
+  x.cucp_ue_count     = c.nof_ues;
+  x.cucp_imeisv_count = c.imeisv_count;
+  for (unsigned i = 0; i != max_nof_ues; ++i) {
+    x.cucp_ue[i] = i < c.nof_ues ? c.ues[i] : aurora_cucp_ue_t{};
+  }
+  x.cucp_cell_count = c.nof_cells;
+  for (unsigned i = 0; i != AURORA_MAX_CUCP_CELLS; ++i) {
+    x.cucp_cell[i] = i < c.nof_cells ? c.cells[i] : aurora_cucp_cell_t{};
+  }
+
+  // Transitions of AMFs missing from the snapshot are dropped.
+  std::array<uint32_t, AURORA_MAX_AMFS> up{}, down{};
+  for (unsigned k = 0; k != AURORA_MAX_AMFS; ++k) {
+    up[k]   = take(c.amf_up[k]);
+    down[k] = take(c.amf_down[k]);
+  }
+  x.ngap_amf_count = c.nof_amfs;
+  for (unsigned i = 0; i != AURORA_MAX_AMFS; ++i) {
+    aurora_ngap_amf_t& o = x.ngap_amf[i];
+    o                    = aurora_ngap_amf_t{};
+    if (i >= c.nof_amfs) {
+      continue;
+    }
+    const amf_snapshot& a    = c.amfs[i];
+    const unsigned      slot = a.amf_index % AURORA_MAX_AMFS;
+    std::memcpy(o.amf_name, a.name, sizeof(o.amf_name));
+    o.amf_name[sizeof(o.amf_name) - 1] = '\0';
+    o.valid                            = 1;
+    o.amf_index                        = a.amf_index;
+    o.connected                        = a.connected ? 1 : 0;
+    o.up_events                        = up[slot];
+    o.down_events                      = down[slot];
+    up[slot] = down[slot] = 0;
+
+    // The interval values are the increase since the previous publication of the same AMF.
+    cucp_acc::prev_totals& p = c.prev[slot];
+    if (!p.valid || std::strncmp(p.name, a.name, sizeof(p.name)) != 0) {
+      p       = cucp_acc::prev_totals{};
+      p.valid = true;
+      std::memcpy(p.name, a.name, sizeof(p.name));
+    }
+    const amf_counters& t = a.totals;
+    o.pdu_requested_total = t.pdu_requested;
+    o.pdu_setup_total     = t.pdu_setup;
+    o.pdu_failed_total    = t.pdu_failed;
+    o.cn_paging_total     = t.cn_paging;
+    o.pdu_requested       = delta(t.pdu_requested, p.totals.pdu_requested);
+    o.pdu_setup           = delta(t.pdu_setup, p.totals.pdu_setup);
+    o.pdu_failed          = delta(t.pdu_failed, p.totals.pdu_failed);
+    o.cn_paging           = delta(t.cn_paging, p.totals.cn_paging);
+    for (unsigned k = 0; k != AURORA_NGAP_NOF_CAUSES; ++k) {
+      o.pdu_failed_by_cause_total[k] = t.pdu_failed_by_cause[k];
+      o.pdu_failed_by_cause[k]       = delta(t.pdu_failed_by_cause[k], p.totals.pdu_failed_by_cause[k]);
+    }
+    p.totals = t;
+  }
+}
+
+static_assert(ngap_nof_causes == AURORA_NGAP_NOF_CAUSES, "NGAP cause count differs between hooks and SHM");
+static_assert(static_cast<unsigned>(rrc_reest_event::nof_events) == 3, "aurora_rrc_stats_t has 3 reest counters");
 
 void publish_f1c_proc(aurora_f1c_proc_stats_t& out, f1c_proc_acc& acc)
 {
@@ -810,14 +1297,25 @@ void detail::publish_interval(aurora_metrics& m, global_state& st)
     publish_mac_ue(m, st.mac_ues[slot], slot, t, now_ns, unsigned(st.cfg.collection_interval.count()));
   }
   publish_ul_phy_cell(m.ext, t);
+  publish_l1_fapi(m.ext, st);
+  publish_sched_cell(m.ext, st, t);
+  publish_du_high(m.ext, st);
   publish_rlc(m, st);
-  uint64_t pdcp_tx = 0, pdcp_rx = 0;
-  publish_pdcp(m, st, pdcp_tx, pdcp_rx);
+  pdcp_totals pdcp;
+  publish_pdcp(m, st, pdcp);
   publish_gtp(m, st);
-  publish_aggregates(m, st, t, pdcp_tx, pdcp_rx);
+  publish_aggregates(m, st, t, pdcp.drb_tx_sdu_bytes, pdcp.drb_rx_sdu_bytes);
   publish_handover_ext(m.ext, st);
+  publish_rrc_ext(m.ext, st, now_ns);
+  publish_meas_ext(m.ext, st);
+  publish_cucp_ext(m.ext, st);
+  // Without a MAC (CU, CU-CP) there are no MAC UEs: report the RRC_CONNECTED count of the CU-CP instead.
+  if (m.ran_type == RAN_CU || m.ran_type == RAN_CU_CP) {
+    m.kpm_metrics[0].value = m.ext.rrc.conn_cur;
+  }
   publish_f1(m, st);
   publish_rusage(m);
+  detail::publish_bufpool(m.ext);
 
   if (st.cfg.thread_metrics_enabled) {
     // Collect the interval that just ended, publish it whole, then start the next one.

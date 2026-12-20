@@ -565,6 +565,7 @@ void cell_event_manager::handle_ue_reconfiguration(ue_config_update_event ev)
       // Trace/log event.
       ev_logger.enqueue(scheduler_event_logger::ue_reconf_event{ue_index, crnti});
       metrics.handle_ue_reconfiguration(ue_index);
+      aurora::on_ue_reconfigured(ue_index);
     }
   });
 }

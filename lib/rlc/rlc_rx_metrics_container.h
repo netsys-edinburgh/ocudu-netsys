@@ -79,7 +79,9 @@ public:
 
   void metrics_add_malformed_pdus(uint32_t num_pdus_)
   {
+    // Counted in rxpdu_dd_pkts with the duplicates (OAI meaning) and on its own.
     aurora_tap.add(aurora::rlc_counter::rxpdu_dd_pkts, num_pdus_);
+    aurora_tap.add(aurora::rlc_counter::rxpdu_malformed_pkts, num_pdus_);
     if (not enabled) {
       return;
     }
@@ -88,6 +90,7 @@ public:
 
   void metrics_add_sdu_latency(uint32_t sdu_latency_us_)
   {
+    aurora_tap.rx_sdu_latency(sdu_latency_us_);
     if (not enabled) {
       return;
     }

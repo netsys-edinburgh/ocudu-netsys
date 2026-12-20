@@ -48,6 +48,11 @@
 #define AURORA_INFRA_MAX_GPUS           4
 #define AURORA_INFRA_CONTAINER_NAME_LEN 128
 #define AURORA_INFRA_PATH_LEN           256
+#define AURORA_INFRA_MAX_POWER_SENSORS  8
+#define AURORA_INFRA_MAX_HWMON_TEMPS    16
+#define AURORA_INFRA_MAX_HWMON_FANS     4
+#define AURORA_INFRA_SENSOR_LABEL_LEN   48
+#define AURORA_INFRA_MAX_ETHTOOL_NICS   4
 
 /* ---------------------------------------------------------------
  * Backend selector (mirrors aurora_thread_backend_t pattern)
@@ -118,6 +123,16 @@ typedef struct {
     /* Target container PID (on host PID namespace).
      * 0 = auto-discover. */
     pid_t target_pid;
+
+    /* Fronthaul NICs read with ethtool -S (ETHTOOL_GSTATS): comma-separated
+     * interface names or PCI BDFs (0000:01:00.0), at most
+     * AURORA_INFRA_MAX_ETHTOOL_NICS. Empty = ethtool collection off. */
+    char ethtool_nics[AURORA_INFRA_PATH_LEN];
+
+    /* Host NICs from /proc/1/net/dev whose name starts with one of these
+     * comma-separated prefixes are skipped ("-" = no prefix filter). SR-IOV
+     * VFs and VF representors are always skipped. */
+    char nic_filter[AURORA_INFRA_PATH_LEN];
 } aurora_infra_config_t;
 
 /* ===============================================================
@@ -356,6 +371,83 @@ typedef struct {
 } aurora_host_net_t;
 
 /* ---------------------------------------------------------------
+ * Host power (hwmon power meters, else Intel RAPL packages)
+ * --------------------------------------------------------------- */
+typedef enum {
+    AURORA_HOST_POWER_SRC_NONE  = 0,
+    AURORA_HOST_POWER_SRC_HWMON = 1,
+    AURORA_HOST_POWER_SRC_RAPL  = 2,
+} aurora_host_power_src_t;
+
+typedef struct {
+    char     label[AURORA_INFRA_SENSOR_LABEL_LEN]; /* e.g. "Module Power Socket 0", "package-0" */
+    uint32_t power_mw;
+    int      valid;                 /* 0 until the sensor was read (RAPL: until two samples) */
+} aurora_host_power_sensor_t;
+
+typedef struct {
+    uint32_t                   num;
+    aurora_host_power_sensor_t s[AURORA_INFRA_MAX_POWER_SENSORS];
+    /* Node power: sum of the "Module Power*" sensors (GH200 module = CPU +
+     * GPU + memory) if any, else of the RAPL packages, else of every sensor. */
+    uint32_t                   node_power_mw;
+    uint32_t                   source;  /* aurora_host_power_src_t */
+} aurora_host_power_t;
+
+/* ---------------------------------------------------------------
+ * Host hwmon temperatures and fans (lm-sensors view)
+ * --------------------------------------------------------------- */
+typedef struct {
+    char    label[AURORA_INFRA_SENSOR_LABEL_LEN];
+    int32_t milli_c;
+    int32_t crit_milli_c;           /* temp<N>_crit, 0 if absent */
+    int     valid;
+} aurora_host_hwmon_temp_t;
+
+typedef struct {
+    char     label[AURORA_INFRA_SENSOR_LABEL_LEN];
+    uint32_t rpm;
+    int      valid;
+} aurora_host_hwmon_fan_t;
+
+typedef struct {
+    uint32_t                 num_temps;
+    aurora_host_hwmon_temp_t temps[AURORA_INFRA_MAX_HWMON_TEMPS];
+    uint32_t                 num_fans;
+    aurora_host_hwmon_fan_t  fans[AURORA_INFRA_MAX_HWMON_FANS];
+    int32_t                  max_temp_mc;  /* highest valid temperature, 0 if none */
+} aurora_host_hwmon_t;
+
+/* ---------------------------------------------------------------
+ * Fronthaul NIC driver counters (ethtool -S), cumulative values as
+ * reported by the driver. mlx5 *_phy counters are port counters, so they
+ * include the traffic DPDK/Aerial handles on a bifurcated port.
+ * --------------------------------------------------------------- */
+typedef struct {
+    char     name[32];              /* resolved interface name */
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t rx_pkts;
+    uint64_t tx_pkts;
+    uint64_t rx_discards;
+    uint64_t tx_discards;
+    uint64_t rx_out_of_buffer;
+    uint64_t rx_crc_err;
+    uint64_t rx_symbol_err;
+    uint64_t rx_len_err;
+    uint64_t rx_pause;
+    uint64_t tx_pause;
+    uint64_t link_down_events;
+    uint64_t fec_corrected_bits;
+    int      valid;                 /* 1 = last ETHTOOL_GSTATS succeeded */
+} aurora_host_ethtool_nic_t;
+
+typedef struct {
+    uint32_t                  num;
+    aurora_host_ethtool_nic_t nics[AURORA_INFRA_MAX_ETHTOOL_NICS];
+} aurora_host_ethtool_t;
+
+/* ---------------------------------------------------------------
  * Host kernel / misc metrics
  * --------------------------------------------------------------- */
 typedef struct {
@@ -375,6 +467,10 @@ typedef struct {
     aurora_host_kernel_t  kernel;
 
     uint64_t timestamp_us;          /* Timestamp of last host metrics update */
+
+    aurora_host_power_t   power;
+    aurora_host_hwmon_t   hwmon;
+    aurora_host_ethtool_t ethtool;
 } aurora_host_metrics_t;
 
 /* ===============================================================
@@ -492,6 +588,50 @@ int aurora_infra_procfs_collect_host_kernel(const aurora_infra_config_t *cfg,
 
 int aurora_infra_procfs_collect_gpu(const aurora_infra_config_t *cfg,
                                     aurora_gpu_stats_t *out);
+
+/* ---------------------------------------------------------------
+ * Host power and hwmon sensors (aurora_infra_power.c)
+ * --------------------------------------------------------------- */
+
+/**
+ * aurora_infra_power_init: discover the hwmon power/temperature/fan inputs
+ * under <host_sys_prefix>/sys/class/hwmon and, when hwmon has no power
+ * sensor, the RAPL packages under <host_sys_prefix>/sys/class/powercap.
+ * Prints the CSV index-to-label map to stderr. Replaces any earlier
+ * discovery. Returns the number of inputs found.
+ */
+int aurora_infra_power_init(const aurora_infra_config_t *cfg);
+
+/**
+ * aurora_infra_power_collect: read the discovered inputs. now_us is the
+ * sample time, used for the RAPL energy-to-power conversion.
+ */
+void aurora_infra_power_collect(uint64_t now_us, aurora_host_power_t *power,
+                                aurora_host_hwmon_t *hwmon);
+
+/* ---------------------------------------------------------------
+ * Fronthaul NIC ethtool counters (aurora_infra_ethtool.c)
+ * --------------------------------------------------------------- */
+
+/* Issues one SIOCETHTOOL request (struct ethtool_* in cmd) for ifname on fd.
+ * Returns 0 on success. Replaceable for tests. */
+typedef int (*aurora_infra_ethtool_ioctl_fn)(int fd, const char *ifname, void *cmd);
+
+/**
+ * aurora_infra_ethtool_init: resolve cfg->ethtool_nics (names or PCI BDFs),
+ * open a socket in the host network namespace (<host_proc_prefix>/proc/1/ns/net,
+ * falling back to our own namespace) and map the wanted counter names to
+ * ETHTOOL_GSTATS indices. ioctl_fn NULL = real ioctl(). Returns the number
+ * of usable NICs.
+ */
+int aurora_infra_ethtool_init(const aurora_infra_config_t *cfg,
+                              aurora_infra_ethtool_ioctl_fn ioctl_fn);
+
+/** aurora_infra_ethtool_collect: one ETHTOOL_GSTATS per NIC, no allocation. */
+void aurora_infra_ethtool_collect(aurora_host_ethtool_t *out);
+
+/** aurora_infra_ethtool_shutdown: close the socket and free the buffers. */
+void aurora_infra_ethtool_shutdown(void);
 
 /* ---------------------------------------------------------------
  * Container discovery

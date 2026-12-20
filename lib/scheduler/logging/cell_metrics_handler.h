@@ -275,6 +275,12 @@ public:
   /// \brief Checks whether the metrics reporting is active.
   bool enabled() const;
 
+  /// Converts a number of slots of the cell numerology to microseconds.
+  std::chrono::microseconds slots_to_us(unsigned nof_slots) const
+  {
+    return std::chrono::microseconds{nof_slots * 1000U / nof_slots_per_sf};
+  }
+
   /// \brief Called when the cell is stopped. This will trigger a cell stop report.
   void handle_cell_deactivation();
 

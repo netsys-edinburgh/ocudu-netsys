@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "fapi_to_mac_indications_fastpath_translator.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/fapi/p7/messages/crc_indication.h"
 #include "ocudu/fapi/p7/messages/rach_indication.h"
 #include "ocudu/fapi/p7/messages/rx_data_indication.h"
@@ -85,6 +86,13 @@ void fapi_to_mac_indications_fastpath_translator::on_rx_data_indication(const fa
   indication.sl_rx      = msg.slot;
   indication.cell_index = to_du_cell_index(sector_id);
 
+  // Counted before the empty check: empty TBs are dropped below.
+  aurora::on_fapi_ul_indication(sector_id,
+                                aurora::fapi_ul_ind::rx_data,
+                                msg.slot.count(),
+                                msg.pdu.transport_block.size(),
+                                !msg.pdu.transport_block.empty());
+
   // PDUs that were not successfully decoded have zero length.
   if (!msg.pdu.transport_block.empty()) {
     if (auto pdu_buffer = byte_buffer::create(msg.pdu.transport_block); pdu_buffer.has_value()) {
@@ -107,6 +115,9 @@ void fapi_to_mac_indications_fastpath_translator::on_rx_data_indication(const fa
 
 void fapi_to_mac_indications_fastpath_translator::on_crc_indication(const fapi::crc_indication& msg)
 {
+  aurora::on_fapi_ul_indication(
+      sector_id, aurora::fapi_ul_ind::crc, msg.slot.count(), 0, msg.pdu.tb_crc_status_ok);
+
   mac_crc_indication_message indication;
   indication.sl_rx = msg.slot;
 
@@ -246,18 +257,21 @@ void fapi_to_mac_indications_fastpath_translator::on_uci_indication(const fapi::
     mac_uci_pdu::pusch_type pusch;
     convert_fapi_to_mac_pusch_uci_ind(pusch, *uci_pusch);
     mac_pdu.pdu = pusch;
+    aurora::on_fapi_ul_indication(sector_id, aurora::fapi_ul_ind::uci_pusch, msg.slot.count());
   } else if (const auto* uci_pusch_format_0_1 = std::get_if<fapi::uci_pucch_pdu_format_0_1>(&msg.pdu)) {
     mac_uci_pdu& mac_pdu = mac_msg.ucis.emplace_back();
     mac_pdu.rnti         = uci_pusch_format_0_1->rnti;
     mac_uci_pdu::pucch_f0_or_f1_type pucch;
     convert_fapi_to_mac_pucch_f0_f1_uci_ind(pucch, *uci_pusch_format_0_1);
     mac_pdu.pdu = pucch;
+    aurora::on_fapi_ul_indication(sector_id, aurora::fapi_ul_ind::uci_pucch_f0f1, msg.slot.count());
   } else if (const auto* uci_pusch_format_2_3_4 = std::get_if<fapi::uci_pucch_pdu_format_2_3_4>(&msg.pdu)) {
     mac_uci_pdu& mac_pdu = mac_msg.ucis.emplace_back();
     mac_pdu.rnti         = uci_pusch_format_2_3_4->rnti;
     mac_uci_pdu::pucch_f2_or_f3_or_f4_type pucch;
     convert_fapi_to_mac_pucch_f2_f3_f4_uci_ind(pucch, *uci_pusch_format_2_3_4);
     mac_pdu.pdu = pucch;
+    aurora::on_fapi_ul_indication(sector_id, aurora::fapi_ul_ind::uci_pucch_f234, msg.slot.count());
   }
 
   if (OCUDU_UNLIKELY(logger.debug.enabled())) {
@@ -269,6 +283,8 @@ void fapi_to_mac_indications_fastpath_translator::on_uci_indication(const fapi::
 
 void fapi_to_mac_indications_fastpath_translator::on_srs_indication(const fapi::srs_indication& msg)
 {
+  aurora::on_fapi_ul_indication(sector_id, aurora::fapi_ul_ind::srs, msg.slot.count());
+
   mac_srs_indication_message mac_msg;
   mac_msg.sl_rx = msg.slot;
 
@@ -294,6 +310,18 @@ void fapi_to_mac_indications_fastpath_translator::on_srs_indication(const fapi::
 
 void fapi_to_mac_indications_fastpath_translator::on_rach_indication(const fapi::rach_indication& msg)
 {
+  // Counted before the occasion check, so that discarded indications are also visible.
+  if (aurora::is_active()) {
+    aurora::on_fapi_rach_indication(sector_id, msg.pdu.preambles.size(), to_dBFS(msg.pdu.avg_rssi), msg.pdu.avg_snr_dB);
+    for (const auto& preamble : msg.pdu.preambles) {
+      std::optional<int64_t> ta;
+      if (preamble.timing_advance_offset) {
+        ta = preamble.timing_advance_offset->to_Tc();
+      }
+      aurora::on_fapi_prach_preamble(sector_id, to_dBFS(preamble.preamble_pwr), ta);
+    }
+  }
+
   static constexpr unsigned MAX_OCCASION_SLOT_INDEX = 79;
   if (msg.pdu.slot_index > MAX_OCCASION_SLOT_INDEX) {
     logger.warning("Sector#{}: Discarding RACH indication for slot {}. Cause: reported PRACH occasion slot index {} "

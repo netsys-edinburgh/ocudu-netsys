@@ -6,10 +6,17 @@
  *   aurora_thread   THREAD_<name>_<metric>; tag thread=<name>, field = <metric>
  *   aurora_kpm      kpm_<KPM name>; field = KPM name
  *   aurora_f1c, aurora_f1u, aurora_rlc, aurora_pdcp, aurora_gtp, aurora_handover (ho_), aurora_rc (rc_, rc0_),
- *   aurora_csi, aurora_rusage (ru_), aurora_infra (infra_), aurora_phy (ul_phy_)
+ *   aurora_csi, aurora_rusage (ru_), aurora_infra (infra_), aurora_phy (ul_phy_), aurora_sched (sched_),
+ *   aurora_du_high (duh_), aurora_l1_fapi (l1_fapi_), aurora_bufpool (bufpool_)
+ *   aurora_aerial   Aerial L1 scrape: aerial_c<L>_<field> with tag cell=<L>, field = <field>; aerial_<field> (node
+ *                   level) without the cell tag, field = <field>
  *   aurora_anomaly  anomaly_label (string field: normal, mac_contention, pdcp_contention+..., unknown)
  *   aurora_mac      every other column (HARQ, CRC, SINR/CQI/BSR, FAPI, per-UE MAC aggregates, ...)
  * Outside flows, threads and KPMs, the field key is the full CSV column name.
+ * aurora_ue (per-UE rows, tags rnti and ue_slot) is sent with aurora_influx_send_point(), not from the CSV row.
+ * So are aurora_rlc_rb and aurora_pdcp_rb (one point per active bearer, tags ue_slot, rnti, rb, rbid, mode),
+ * aurora_gtp_tunnel (one point per active GTP-U tunnel, tags ue_slot, rnti, tunnel, qfi; see aurora_reader_rb.h),
+ * aurora_ue_meas, aurora_cucp_ue (CU-CP per UE) and aurora_handover_du (per source DU; see aurora_reader_ue.h).
  * Values keep the CSV text; empty and non-finite values are left out.
  */
 
@@ -244,7 +251,9 @@ static const struct { const char *prefix, *measurement; } k_prefixes[] = {
     {"f1c_", "aurora_f1c"},   {"f1u_", "aurora_f1u"},     {"rlc_", "aurora_rlc"},       {"pdcp_", "aurora_pdcp"},
     {"gtp_", "aurora_gtp"},   {"ho_", "aurora_handover"}, {"rc0_", "aurora_rc"},        {"rc_", "aurora_rc"},
     {"csi_", "aurora_csi"},   {"ru_", "aurora_rusage"},   {"infra_", "aurora_infra"},
-    {"anomaly_", "aurora_anomaly"}, {"ul_phy_", "aurora_phy"},
+    {"anomaly_", "aurora_anomaly"}, {"ul_phy_", "aurora_phy"}, {"sched_", "aurora_sched"},
+    {"duh_", "aurora_du_high"}, {"rrc_", "aurora_rrc"}, {"meas_", "aurora_meas"}, {"cucp_", "aurora_cucp"},
+    {"ngap_", "aurora_ngap"}, {"l1_fapi_", "aurora_l1_fapi"}, {"bufpool_", "aurora_bufpool"},
 };
 
 /* Returns the series index for (measurement, optional extra tag), creating it. */
@@ -309,6 +318,20 @@ static void map_column(int col, const char *name, const char *const *thread_pref
     }
     if (!strncmp(name, "kpm_", 4)) {
         series_add(series_for("aurora_kpm", NULL, NULL), col, name + 4);
+        return;
+    }
+    /* Aerial L1 scrape: "aerial_c<L>_<field>" per cell (labels have no underscore), "aerial_<field>" per node. No node
+     * column starts with "c". */
+    if (!strncmp(name, "aerial_", 7)) {
+        const char *rest = name + 7;
+        const char *us   = rest[0] == 'c' ? strchr(rest, '_') : NULL;
+        if (us && us > rest + 1) {
+            char cell[32];
+            snprintf(cell, sizeof(cell), "%.*s", (int)(us - rest - 1), rest + 1);
+            series_add(series_for("aurora_aerial", "cell", cell), col, us + 1);
+        } else {
+            series_add(series_for("aurora_aerial", NULL, NULL), col, rest);
+        }
         return;
     }
     for (size_t i = 0; i < sizeof(k_prefixes) / sizeof(k_prefixes[0]); i++) {
@@ -418,6 +441,40 @@ int aurora_influx_send_row(const char *row)
     return rc;
 }
 
+/* Points queued by aurora_influx_send_point(). */
+static buf_t g_pending_points = {0};
+
+int aurora_influx_send_point(const char *measurement, const char *tagset, const char *fieldset,
+                             unsigned long long timestamp_us)
+{
+    if (g_transport == TRANSPORT_NONE) return -1;
+    if (!fieldset || !*fieldset) return 0;
+    buf_put_escaped(&g_pending_points, measurement, ", ");
+    buf_puts(&g_pending_points, g_tags);
+    if (tagset && *tagset) {
+        buf_puts(&g_pending_points, ",");
+        buf_puts(&g_pending_points, tagset);
+    }
+    char ts[48];
+    snprintf(ts, sizeof(ts), " %llu000\n", timestamp_us);
+    buf_puts(&g_pending_points, " ");
+    buf_puts(&g_pending_points, fieldset);
+    buf_puts(&g_pending_points, ts);
+    return 0;
+}
+
+int aurora_influx_flush_points(void)
+{
+    if (g_pending_points.len == 0) return 0;
+    int rc = -1;
+    if (g_transport != TRANSPORT_NONE)
+        rc = g_transport == TRANSPORT_UDP ? send_udp(g_pending_points.data, g_pending_points.len)
+                                          : send_stream(g_pending_points.data, g_pending_points.len);
+    g_pending_points.len     = 0;
+    g_pending_points.data[0] = '\0';
+    return rc;
+}
+
 unsigned long aurora_influx_rows_sent(void) { return g_rows_sent; }
 unsigned long aurora_influx_rows_dropped(void) { return g_rows_dropped; }
 
@@ -434,4 +491,9 @@ void aurora_influx_close(void)
     free(g_series);
     g_series     = NULL;
     g_nof_series = 0;
+    g_nof_columns = 0;
+    g_tags[0]     = '\0';
+    g_transport   = TRANSPORT_NONE;
+    free(g_pending_points.data);
+    g_pending_points = (buf_t){0};
 }

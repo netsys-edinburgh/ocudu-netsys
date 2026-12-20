@@ -41,6 +41,20 @@ public:
       aurora::pdcp_tx_sojourn(ue_index, rb_index, ns);
     }
   }
+  /// RX crypto cost of one PDU. Safe from the security engine threads.
+  void rx_proc_latency(uint64_t ns) const
+  {
+    if (valid()) {
+      aurora::pdcp_rx_proc_latency(ue_index, rb_index, ns);
+    }
+  }
+  /// RX latency of one SDU: PDU reception to delivery to the upper layer.
+  void rx_sojourn(uint64_t ns) const
+  {
+    if (valid()) {
+      aurora::pdcp_rx_sojourn(ue_index, rb_index, ns);
+    }
+  }
   void removed() const
   {
     if (valid()) {

@@ -22,3 +22,19 @@ if (ZEROMQ_FOUND)
     target_link_libraries(aurora_e3_test ${ZEROMQ_LIBRARIES})
 endif ()
 add_test(aurora_e3_test aurora_e3_test)
+
+add_executable(aurora_reader_ue_test aurora_reader_ue_test.cpp)
+target_link_libraries(aurora_reader_ue_test aurora_reader_output GTest::gtest ocudu_gtest_main)
+add_test(aurora_reader_ue_test aurora_reader_ue_test)
+
+add_executable(aurora_reader_rb_test aurora_reader_rb_test.cpp)
+target_link_libraries(aurora_reader_rb_test aurora_reader_output GTest::gtest ocudu_gtest_main)
+add_test(aurora_reader_rb_test aurora_reader_rb_test)
+
+add_executable(aurora_infra_test aurora_infra_test.cpp)
+target_link_libraries(aurora_infra_test ocudu_aurora_infra GTest::gtest ocudu_gtest_main)
+add_test(aurora_infra_test aurora_infra_test)
+
+add_executable(aurora_reader_aerial_test aurora_reader_aerial_test.cpp)
+target_link_libraries(aurora_reader_aerial_test aurora_reader_output GTest::gtest ocudu_gtest_main)
+add_test(aurora_reader_aerial_test aurora_reader_aerial_test)

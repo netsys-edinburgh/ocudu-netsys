@@ -15,9 +15,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ocudu {
@@ -75,6 +77,9 @@ inline bool is_active() noexcept
 {
   return detail::active.load(std::memory_order_acquire);
 }
+
+/// Collection interval of the running AURORA instance, or zero when AURORA is not active.
+std::chrono::milliseconds collection_interval() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Group 1 - traffic flows (bytes + per-packet size histogram).
@@ -239,6 +244,132 @@ void on_scheduler_slot(unsigned pci,
                        bool                      is_dl_slot,
                        bool                      is_ul_slot) noexcept;
 
+/// Number of bins of the scheduler decision latency histogram (same as scheduler_cell_metrics).
+constexpr unsigned sched_lat_hist_bins = 10;
+/// Bin width of the scheduler decision latency histogram. The last bin is open.
+constexpr std::chrono::microseconds sched_lat_hist_bin_width{50};
+
+/// Failed allocation attempts of one scheduler slot (sched_result::failed_attempts).
+struct sched_failed_allocs {
+  /// DL PDCCH, common and UE-dedicated SearchSpaces.
+  unsigned dl_pdcch = 0;
+  /// UL PDCCH, common and UE-dedicated SearchSpaces.
+  unsigned ul_pdcch = 0;
+  /// DL PDCCH in common SearchSpaces, subset of dl_pdcch.
+  unsigned common_dl_pdcch = 0;
+  /// UL PDCCH in common SearchSpaces, subset of ul_pdcch.
+  unsigned common_ul_pdcch = 0;
+  /// UCI allocations.
+  unsigned uci = 0;
+  /// Fallback DL grants dropped because the common HARQ-ACK PUCCH collided on every candidate k1.
+  unsigned fallback_uci = 0;
+
+  bool any() const { return (dl_pdcch | ul_pdcch | common_dl_pdcch | common_ul_pdcch | uci | fallback_uci) != 0; }
+};
+void on_sched_failed_allocs(const sched_failed_allocs& failed) noexcept;
+
+/// Per-UE scheduler delay, measured as in the scheduler UE metrics.
+enum class sched_delay : unsigned {
+  /// PHR MAC CE reception to processing.
+  ul_ce,
+  /// PUSCH slot to CRC.indication processing.
+  crc,
+  /// PUSCH slot to processing of the HARQ-ACK multiplexed on it.
+  pusch_harq,
+  /// PUCCH slot to processing of the HARQ-ACK it carried.
+  pucch_harq,
+  /// Oldest unserved SR to the next PUSCH grant.
+  sr_to_pusch,
+  /// Gap between two consecutive PDSCH grants.
+  pdsch_distance,
+  /// Gap between two consecutive PUSCH grants.
+  pusch_distance,
+  /// SRB0 DL buffer from non-empty to empty.
+  srb0_flush,
+  /// SRB1 DL buffer from non-empty to empty.
+  srb1_flush,
+  nof_kinds
+};
+void on_sched_delay(unsigned ue_index, sched_delay kind, std::chrono::microseconds delay) noexcept;
+
+/// UE reconfiguration applied by the scheduler.
+void on_ue_reconfigured(unsigned ue_index) noexcept;
+
+/// FAPI ERROR.indication received from the L1, with its SCF error code and message type ID.
+void on_fapi_error_indication(unsigned error_code, unsigned message_id) noexcept;
+
+/// Timing of one MAC DL slot, from the SLOT.indication to the FAPI requests sent to the L1. Optional stages are empty
+/// when they did not take place in the slot.
+struct mac_slot_timing {
+  /// SLOT.indication dequeue to end of the slot processing.
+  std::chrono::nanoseconds wall{0};
+  /// SLOT.indication enqueue to dequeue.
+  std::chrono::nanoseconds dequeue{0};
+  /// Scheduler decision.
+  std::chrono::nanoseconds sched{0};
+  /// DL_TTI.request, after the scheduler decision.
+  std::optional<std::chrono::nanoseconds> dl_tti;
+  /// TX_Data.request, after the DL_TTI.request.
+  std::optional<std::chrono::nanoseconds> tx_data;
+  /// UL_TTI.request, after the previous request.
+  std::optional<std::chrono::nanoseconds> ul_tti;
+  /// Time between this SLOT.indication and the previous one.
+  std::optional<std::chrono::nanoseconds> slot_ind_gap;
+  /// Time spent pulling RLC PDUs.
+  std::optional<std::chrono::nanoseconds> rlc_pull;
+  /// Slot duration of the cell numerology.
+  std::chrono::nanoseconds slot_duration{0};
+  /// Voluntary context switches of the slot.
+  uint32_t vol_ctxsw = 0;
+  /// Involuntary context switches of the slot.
+  uint32_t invol_ctxsw = 0;
+};
+void on_mac_dl_slot(const mac_slot_timing& timing) noexcept;
+
+/// One UL MAC PDU handled by the MAC, with its decode time.
+void on_mac_ul_pdu(std::chrono::nanoseconds decode) noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// L1 FAPI P7 boundary hooks, called by the MAC-side FAPI translators of each sector (cell) with any FAPI L1, e.g. the
+// NVIDIA Aerial L1 through the Aerial plugin. A sector >= AURORA_MAX_RC_CELLS is dropped.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Number of DL_TTI.request PDU types, in FAPI variant order: PDCCH, PDSCH, CSI-RS, SSB, PRS.
+constexpr unsigned fapi_nof_dl_pdu_types = 5;
+/// Number of UL_TTI.request PDU types, in FAPI variant order: PRACH, PUSCH, PUCCH, SRS.
+constexpr unsigned fapi_nof_ul_pdu_types = 4;
+
+/// UL indication received from the L1.
+enum class fapi_ul_ind : uint8_t { rx_data, crc, uci_pusch, uci_pucch_f0f1, uci_pucch_f234, srs };
+
+/// SLOT.indication of a sector, with its extended slot count (HyperSFN included) and numerology.
+void on_fapi_slot_indication(unsigned sector, uint32_t slot_count, unsigned numerology) noexcept;
+/// DL_TTI.request sent to the L1, with its number of PDUs per type (fapi_nof_dl_pdu_types order).
+void on_fapi_dl_tti_request(unsigned sector, const std::array<uint16_t, fapi_nof_dl_pdu_types>& nof_pdus) noexcept;
+/// UL_TTI.request sent to the L1, with its number of PDUs per type (fapi_nof_ul_pdu_types order).
+void on_fapi_ul_tti_request(unsigned sector, const std::array<uint16_t, fapi_nof_ul_pdu_types>& nof_pdus) noexcept;
+/// UL_DCI.request sent to the L1, with its number of PDCCH PDUs.
+void on_fapi_ul_dci_request(unsigned sector, unsigned nof_pdcch) noexcept;
+/// TX_Data.request sent to the L1, with its number of PDUs and their total size.
+void on_fapi_tx_data_request(unsigned sector, unsigned nof_pdus, uint64_t nof_bytes) noexcept;
+/// UL indication of one PDU for the slot `slot_count` (slot_point count, without HyperSFN). `nof_bytes` is the
+/// RX_Data.indication transport block size. `ok` is false for an empty RX_Data.indication TB or a failed CRC.
+void on_fapi_ul_indication(unsigned    sector,
+                           fapi_ul_ind kind,
+                           uint32_t    slot_count,
+                           uint32_t    nof_bytes = 0,
+                           bool        ok        = true) noexcept;
+/// RACH.indication of one PRACH occasion, with its average RSSI (dBFS) and SNR (dB) when the L1 reports them.
+void on_fapi_rach_indication(unsigned             sector,
+                             unsigned             nof_preambles,
+                             std::optional<float> rssi_dbfs,
+                             std::optional<float> snr_db) noexcept;
+/// One preamble of a RACH.indication, with its power (dBFS) and timing advance (Tc units) when the L1 reports them.
+void on_fapi_prach_preamble(unsigned sector, std::optional<float> pwr_dbfs, std::optional<int64_t> ta_tc) noexcept;
+/// FAPI ERROR.indication of a sector. Counts the indication per sector and in the pooled breakdown by code and message
+/// (on_fapi_error_indication(error_code, message_id)).
+void on_fapi_error_indication(unsigned sector, unsigned error_code, unsigned message_id) noexcept;
+
 // ---------------------------------------------------------------------------------------------------------------------
 // CU-CP hooks. Group 11.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -253,6 +384,81 @@ void on_handover_preparation_success() noexcept;
 void on_du_count(unsigned nof_dus) noexcept;
 /// L3 RSRQ (dB) from a UE measurement report of the serving cell.
 void on_serving_cell_rsrq(float rsrq_db) noexcept;
+
+/// RRC re-establishment events, as counted by the OCUDU RRC DU metrics.
+enum class rrc_reest_event : unsigned {
+  attempt = 0,            ///< RRC Reestablishment Request received.
+  success_with_ue_ctx,    ///< Re-establishment completed with the UE context.
+  success_without_ue_ctx, ///< Re-establishment fell back to RRC setup (UE context not found).
+  nof_events
+};
+/// RRC re-establishment event of any DU of the CU-CP. Called on the CU-CP executor.
+void on_rrc_reestablishment(rrc_reest_event event) noexcept;
+/// Change of the number of RRC_CONNECTED and RRC_INACTIVE UEs (e.g. +1/0 on RRC setup, -1/+1 on suspend). Called on
+/// the CU-CP executor, which is the only writer of these counts.
+void on_rrc_connection_change(int delta_connected, int delta_inactive) noexcept;
+
+/// SSB quantities of one cell in a UE measurement report. A quantity the UE did not report is std::nullopt.
+struct meas_quantities {
+  std::optional<float> rsrp_dbm;
+  std::optional<float> rsrq_db;
+  std::optional<float> sinr_db;
+};
+/// One neighbour cell of a UE measurement report.
+struct meas_neighbour {
+  uint16_t        pci = 0;
+  meas_quantities meas;
+};
+/// RRC measurement report of a UE, with the serving cell and the neighbour cells in report order. Called on the CU-CP
+/// executor.
+void on_ue_meas_report(unsigned               cu_cp_ue_index,
+                       uint16_t               rnti,
+                       uint16_t               serving_pci,
+                       const meas_quantities& serving,
+                       const meas_neighbour*  neighbours,
+                       size_t                 nof_neighbours) noexcept;
+
+/// Number of NGAP causes (OCUDU NOF_CAUSES, indexed by cause_to_index()).
+constexpr unsigned ngap_nof_causes = 75;
+
+/// One UE of the CU-CP.
+struct cucp_ue_info {
+  unsigned                cu_cp_ue_index = 0;
+  uint16_t                rnti           = 0;
+  uint16_t                pci            = 0;
+  uint64_t                gnb_du_id      = 0;
+  /// Same values as OCUDU rrc_state: 0 idle, 1 connected, 2 inactive.
+  uint8_t                 rrc_state = 0;
+  std::optional<uint64_t> masked_imeisv;
+};
+/// One served cell of a DU connected to the CU-CP.
+struct cucp_cell_info {
+  uint64_t gnb_du_id = 0;
+  uint64_t nci       = 0;
+  uint32_t plmn_bcd  = 0;
+  uint16_t pci       = 0;
+};
+/// One AMF of the CU-CP with its cumulative NGAP PDU session counters, summed over every S-NSSAI.
+struct ngap_amf_info {
+  unsigned                                amf_index = 0;
+  std::string_view                        amf_name;
+  bool                                    connected     = false;
+  uint32_t                                pdu_requested = 0;
+  uint32_t                                pdu_setup     = 0;
+  uint32_t                                pdu_failed    = 0;
+  std::array<uint32_t, ngap_nof_causes>   pdu_failed_by_cause{};
+  uint32_t                                cn_paging = 0;
+};
+/// State of the CU-CP UEs, the served cells of its DUs and its AMFs. The CU-CP calls it on its executor once per
+/// collection interval. It also frees the measurement report slots of UEs that are gone.
+void on_cu_cp_snapshot(const cucp_ue_info*   ues,
+                       size_t                nof_ues,
+                       const cucp_cell_info* cells,
+                       size_t                nof_cells,
+                       const ngap_amf_info*  amfs,
+                       size_t                nof_amfs) noexcept;
+/// Connection state of an AMF set by the CU-CP. Only changes of the state are counted.
+void on_amf_connection(unsigned amf_index, bool connected) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // F1-C (F1AP) hooks, called by the F1-C gateways for every F1AP message, once per process.
@@ -353,6 +559,10 @@ enum class rlc_counter : unsigned {
   txpdu_dd_bytes,
   txpdu_segmented,
   tx_window_stall_events,
+  tx_sdu_dropped,          ///< TX SDUs dropped on a full SDU queue (also counted in txpdu_dd_pkts).
+  tx_sdu_discarded,        ///< TX SDUs discarded on PDCP request (also counted in txpdu_dd_pkts).
+  tx_sdu_discard_failures, ///< PDCP discard requests for SDUs that were already sent or not found.
+  rxpdu_malformed_pkts,    ///< Malformed RX PDUs (also counted in rxpdu_dd_pkts, with duplicates).
   nof_counters
 };
 enum class rlc_gauge : unsigned {
@@ -369,6 +579,12 @@ enum class rlc_gauge : unsigned {
 void rlc_bearer_created(unsigned ue_index, unsigned rb_index, rlc_mode mode) noexcept;
 void rlc_add(unsigned ue_index, unsigned rb_index, rlc_counter c, uint64_t value = 1) noexcept;
 void rlc_set(unsigned ue_index, unsigned rb_index, rlc_gauge g, uint32_t value) noexcept;
+/// TX SDU latency: SDU arrival at RLC until MAC pulls its last byte, in us.
+void rlc_tx_sdu_latency(unsigned ue_index, unsigned rb_index, uint32_t latency_us) noexcept;
+/// RX SDU latency: first segment received until the SDU is delivered to PDCP, in us.
+void rlc_rx_sdu_latency(unsigned ue_index, unsigned rb_index, uint32_t latency_us) noexcept;
+/// Duration of one MAC pull of an RLC PDU (pull_pdu), in ns. Feeds the bearer and the cell histogram.
+void rlc_pull_latency(unsigned ue_index, unsigned rb_index, uint32_t latency_ns) noexcept;
 /// ANOMALY injection point on the RLC data path (QUEUE_TUNING jitter).
 void rlc_hook_anomaly() noexcept;
 
@@ -388,6 +604,7 @@ enum class pdcp_counter : unsigned {
   rxpdu_lost_pkts,
   rxpdu_dd_pkts,
   rxpdu_oo_pkts,
+  rx_integrity_failed, ///< RX PDUs that failed integrity verification.
   nof_counters
 };
 
@@ -399,6 +616,10 @@ void pdcp_tx_proc_latency(unsigned ue_index, unsigned rb_index, uint64_t proc_la
 /// TX sojourn of one SDU: arrival at PDCP until the PDU is handed to the lower layers. AURORA reports
 /// txsdu_wt_us = avg sojourn - avg processing cost (i.e. queueing in the crypto / UE executors).
 void pdcp_tx_sojourn(unsigned ue_index, unsigned rb_index, uint64_t sojourn_ns) noexcept;
+/// RX crypto cost of one PDU (deciphering + integrity check). Called from the security engine threads.
+void pdcp_rx_proc_latency(unsigned ue_index, unsigned rb_index, uint64_t proc_latency_ns) noexcept;
+/// RX latency of one SDU: PDU reception at PDCP until the SDU is delivered to the upper layer.
+void pdcp_rx_sojourn(unsigned ue_index, unsigned rb_index, uint64_t sojourn_ns) noexcept;
 /// ANOMALY injection point on the PDCP data path (QUEUE_TUNING jitter).
 void pdcp_hook_anomaly() noexcept;
 

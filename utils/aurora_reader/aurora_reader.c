@@ -42,6 +42,9 @@
 #include "aurora_shm.h"
 #include "aurora_infra.h"
 #include "aurora_reader_influx.h"
+#include "aurora_reader_ue.h"
+#include "aurora_reader_rb.h"
+#include "aurora_reader_aerial.h"
 #include <ctype.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -174,6 +177,11 @@ typedef struct {
 
 /* OCUDU extension, reduced over active UEs / DUs (see struct aurora_metrics_ext). */
 #define EXT_CSV_HO_DUS 4
+#define EXT_CSV_CUCP_CELLS 4
+/* Per-DU handover and per-cell CU-CP column blocks of the CSV (--csv-ho-dus, --csv-cucp-cells). The defaults keep
+ * the column positions of earlier CSV files. */
+static int g_csv_ho_dus     = EXT_CSV_HO_DUS;
+static int g_csv_cucp_cells = EXT_CSV_CUCP_CELLS;
 typedef struct {
     int      present;                          /* producer published an extension */
     uint64_t csi_reports, csi_invalid_reports;
@@ -184,13 +192,68 @@ typedef struct {
     agg_t    ul_failure_timer_ms;
     uint32_t ho_prep_attempts, ho_prep_success, ho_prep_attempts_total, ho_prep_success_total;
     uint32_t ho_du_count;
-    aurora_du_ho_stats_t ho_du[EXT_CSV_HO_DUS];
+    aurora_du_ho_stats_t ho_du[AURORA_MAX_HO_DUS];
     int      anomaly_present;                  /* producer publishes the anomaly label (extension version >= 2) */
     char     anomaly_label[AURORA_ANOMALY_LABEL_LEN];
     /* Extension version >= 3: UL L1 measurements pooled over all UEs (FAPI CRC.indication / UCI.indication). */
     aurora_ul_power_t    ul_phy_pusch_rsrp, ul_phy_pusch_rssi, ul_phy_pucch_rsrp, ul_phy_pucch_rssi;
     aurora_invalid_uci_t ul_phy_invalid_uci;
     uint32_t             ul_phy_ues;           /* UEs with at least one UL power report this interval */
+    /* Scheduler decision latency (top-level sched_loop_*, every version). */
+    float                sched_latency_avg_us;
+    uint64_t             sched_latency_max_us;
+    /* Extension version >= 4: scheduler and DU-high metrics (zero when the producer is older). */
+    uint32_t              sched_latency_hist[AURORA_SCHED_LAT_BINS];
+    aurora_sched_failed_t sched_failed;
+    uint32_t              sched_ue_reconf;
+    aurora_fapi_err_ind_t sched_err_ind;
+    aurora_delay_t        sched_delay[AURORA_SCHED_DELAY_KINDS];
+    aurora_lat_t          duh_lat[8];          /* wall, dequeue, sched, dl_tti, tx_data, ul_tti, slot_ind_gap, rlc_pull */
+    uint32_t              duh_slots, duh_vol_ctxsw, duh_invol_ctxsw, duh_ul_pdus;
+    float                 duh_cpu_pct;
+    aurora_lat_t          duh_ul_decode;
+    /* RLC and PDCP cell totals from the per-bearer arrays (every version). */
+    uint32_t              interval_ms;         /* producer collection interval */
+    uint64_t              rlc_txsdu_pkts, rlc_rxsdu_pkts, rlc_txpdu_pkts, rlc_rxpdu_pkts;
+    uint64_t              rlc_drb_txsdu_bytes, rlc_drb_rxsdu_bytes;
+    uint64_t              pdcp_drb_txsdu_bytes, pdcp_drb_rxsdu_bytes;
+    /* Extension version >= 5: RLC and PDCP counters, latencies and CPU use. */
+    int                   rlc_pdcp_present;
+    uint64_t              rlc_tx_sdu_dropped, rlc_tx_sdu_discarded, rlc_tx_discard_failures, rlc_rx_pdu_malformed;
+    uint64_t              rlc_tx_sdu_lat_nof, rlc_rx_sdu_lat_nof;
+    double                rlc_tx_sdu_lat_sum_us, rlc_rx_sdu_lat_sum_us; /* sum of avg x nof over the bearers */
+    uint32_t              rlc_tx_sdu_lat_max_us, rlc_rx_sdu_lat_max_us;
+    uint32_t              rlc_pull_lat_hist[AURORA_RLC_PULL_LAT_BINS];
+    uint32_t              rlc_pull_lat_nof, rlc_pull_lat_avg_ns, rlc_pull_lat_max_ns;
+    float                 pdcp_tx_cpu_pct, pdcp_rx_cpu_pct, pdcp_cpu_pct;
+    uint32_t              pdcp_dl_lat_nof, pdcp_ul_lat_nof;
+    float                 pdcp_dl_lat_avg_us, pdcp_ul_lat_avg_us;
+    uint64_t              pdcp_rx_integrity_failed;
+    /* Extension version >= 6: CU-CP RRC, measurement reports, UEs, served cells and AMFs. */
+    int                   cucp_present;
+    aurora_rrc_stats_t    rrc;
+    uint32_t              meas_reports, meas_ues, meas_neigh_reports, meas_neigh_best_nof, meas_ho_margin_nof;
+    aurora_ul_power_t     meas_serving_rsrp, meas_serving_rsrq, meas_serving_sinr;
+    float                 meas_neigh_best_rsrp_avg, meas_ho_margin_rsrp_avg;
+    uint32_t              cucp_ues, cucp_ues_connected, cucp_ues_inactive, cucp_dus_with_ues, cucp_active_imeisvs;
+    uint32_t              cucp_cell_count;
+    aurora_cucp_cell_t    cucp_cell[AURORA_MAX_CUCP_CELLS];
+    uint32_t              ngap_amfs, ngap_amfs_connected, ngap_amf_up_events, ngap_amf_down_events;
+    uint64_t              ngap_pdu_requested, ngap_pdu_setup, ngap_pdu_failed;
+    uint64_t              ngap_pdu_requested_total, ngap_pdu_setup_total, ngap_pdu_failed_total;
+    uint64_t              ngap_pdu_failed_cause[5]; /* radio network, transport, NAS, protocol, misc (interval) */
+    uint64_t              ngap_cn_paging;
+    /* Extension version >= 7: L1 FAPI P7 boundary pooled over the valid sectors. Counts are summed, averages
+     * weighted by their sample counts, min/max taken over the sectors. */
+    int                     l1_fapi_present;
+    uint32_t                l1_fapi_sectors;
+    aurora_l1_fapi_sector_t l1_fapi;
+    /* Extension version >= 8: byte_buffer segment pool gauges (segments). */
+    int                     bufpool_present;
+    uint64_t                bufpool_capacity, bufpool_free, bufpool_central, bufpool_central_min;
+    /* Extension version >= 9: HO execution attempts of source DUs beyond AURORA_MAX_HO_DUS (cumulative). */
+    int                     ho_du_overflow_present;
+    uint32_t                ho_du_overflow;
 } ext_snap_t;
 
 /* =========================================================
@@ -424,6 +487,10 @@ typedef struct {
 
     /* OCUDU extension (struct aurora_metrics_ext) */
     ext_snap_t ext;
+
+    /* Aerial L1 scrape taken with this sample (only with --aerial-metrics-url); empty fields unless aerial_fresh. */
+    aurora_aerial_values_t aerial;
+    int                    aerial_fresh;
 } snapshot_t;
 
 /* =========================================================
@@ -493,19 +560,268 @@ static void fill_ext_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
                 e->ul_phy_ues++;
         }
     }
+    if (x->version >= 4 && x->size >= offsetof(struct aurora_metrics_ext, duh_ul_decode) + sizeof(x->duh_ul_decode)) {
+        memcpy(e->sched_latency_hist, x->sched_latency_hist, sizeof(e->sched_latency_hist));
+        e->sched_failed    = x->sched_failed;
+        e->sched_ue_reconf = x->sched_ue_reconf;
+        e->sched_err_ind   = x->sched_err_ind;
+        memcpy(e->sched_delay, x->sched_delay, sizeof(e->sched_delay));
+        const aurora_lat_t *lat[8] = {&x->duh_wall,   &x->duh_dequeue, &x->duh_sched,        &x->duh_dl_tti,
+                                      &x->duh_tx_data, &x->duh_ul_tti, &x->duh_slot_ind_gap, &x->duh_rlc_pull};
+        for (int k = 0; k < 8; k++) e->duh_lat[k] = *lat[k];
+        e->duh_slots       = x->duh_slots;
+        e->duh_vol_ctxsw   = x->duh_vol_ctxsw;
+        e->duh_invol_ctxsw = x->duh_invol_ctxsw;
+        e->duh_cpu_pct     = x->duh_cpu_pct;
+        e->duh_ul_pdus     = x->duh_ul_pdus;
+        e->duh_ul_decode   = x->duh_ul_decode;
+    }
     e->ho_prep_attempts       = x->ho_prep_attempts;
     e->ho_prep_success        = x->ho_prep_success;
     e->ho_prep_attempts_total = x->ho_prep_attempts_total;
     e->ho_prep_success_total  = x->ho_prep_success_total;
     e->ho_du_count            = x->ho_du_count;
-    for (int k = 0; k < EXT_CSV_HO_DUS && k < (int)x->ho_du_count && k < AURORA_MAX_HO_DUS; k++)
+    for (int k = 0; k < (int)x->ho_du_count && k < AURORA_MAX_HO_DUS; k++)
         e->ho_du[k] = x->ho_du[k];
+}
+
+/* L1 FAPI P7 boundary (extension version 7), pooled over the valid sectors. */
+static void pool_ul_power(aurora_ul_power_t *o, const aurora_ul_power_t *p)
+{
+    if (p->nof == 0)
+        return;
+    if (o->nof == 0) {
+        o->min = p->min;
+        o->max = p->max;
+    } else {
+        if (p->min < o->min) o->min = p->min;
+        if (p->max > o->max) o->max = p->max;
+    }
+    o->avg = (float)(((double)o->avg * o->nof + (double)p->avg * p->nof) / (double)(o->nof + p->nof));
+    o->nof += p->nof;
+}
+
+static float weighted(float acc, uint32_t acc_n, float v, uint32_t n)
+{
+    return acc_n + n == 0 ? 0.0F : (float)(((double)acc * acc_n + (double)v * n) / (double)(acc_n + n));
+}
+
+static void fill_l1_fapi_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
+{
+    const struct aurora_metrics_ext *x = &m->ext;
+    if (x->version < 7 || x->size < offsetof(struct aurora_metrics_ext, l1_fapi) + sizeof(x->l1_fapi))
+        return;
+    e->l1_fapi_present = 1;
+    aurora_l1_fapi_sector_t *o = &e->l1_fapi;
+    uint32_t n = x->l1_fapi_nof_sectors < AURORA_MAX_RC_CELLS ? x->l1_fapi_nof_sectors : AURORA_MAX_RC_CELLS;
+    uint32_t ta_n = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const aurora_l1_fapi_sector_t *s = &x->l1_fapi[i];
+        if (!s->valid)
+            continue;
+        e->l1_fapi_sectors++;
+        o->valid = 1;
+        /* Interval samples are one fewer than SLOT.indications; slot_ind is close enough as a weight. */
+        if (s->slot_ind) {
+            if (o->slot_ind == 0 || s->slot_interval_min_ns < o->slot_interval_min_ns)
+                o->slot_interval_min_ns = s->slot_interval_min_ns;
+            if (s->slot_interval_max_ns > o->slot_interval_max_ns) o->slot_interval_max_ns = s->slot_interval_max_ns;
+            if (s->slot_jitter_max_ns > o->slot_jitter_max_ns) o->slot_jitter_max_ns = s->slot_jitter_max_ns;
+            o->slot_interval_avg_ns = weighted(o->slot_interval_avg_ns, o->slot_ind, s->slot_interval_avg_ns, s->slot_ind);
+            o->slot_jitter_avg_ns   = weighted(o->slot_jitter_avg_ns, o->slot_ind, s->slot_jitter_avg_ns, s->slot_ind);
+        }
+        o->slot_ind += s->slot_ind;
+        o->slot_missed += s->slot_missed;
+        o->slot_non_advancing += s->slot_non_advancing;
+        o->dl_tti_req += s->dl_tti_req;
+        o->ul_tti_req += s->ul_tti_req;
+        o->ul_dci_req += s->ul_dci_req;
+        o->tx_data_req += s->tx_data_req;
+        for (int k = 0; k < AURORA_L1_FAPI_DL_PDU_TYPES; k++) o->dl_pdus[k] += s->dl_pdus[k];
+        for (int k = 0; k < AURORA_L1_FAPI_UL_PDU_TYPES; k++) o->ul_pdus[k] += s->ul_pdus[k];
+        o->ul_dci_pdcch += s->ul_dci_pdcch;
+        o->tx_data_pdus += s->tx_data_pdus;
+        o->tx_data_bytes += s->tx_data_bytes;
+        o->rx_data_ind += s->rx_data_ind;
+        o->rx_data_empty += s->rx_data_empty;
+        o->rx_data_bytes += s->rx_data_bytes;
+        o->crc_ind += s->crc_ind;
+        o->crc_ko += s->crc_ko;
+        for (int k = 0; k < AURORA_L1_FAPI_UCI_KINDS; k++) o->uci_ind[k] += s->uci_ind[k];
+        o->srs_ind += s->srs_ind;
+        o->rach_ind += s->rach_ind;
+        pool_ul_power(&o->prach_pwr, &s->prach_pwr);
+        pool_ul_power(&o->prach_rssi, &s->prach_rssi);
+        pool_ul_power(&o->prach_snr, &s->prach_snr);
+        /* The TA sample count is not published: weight by the preambles. */
+        o->prach_ta_avg_tc = weighted(o->prach_ta_avg_tc, ta_n, s->prach_ta_avg_tc, s->prach_preambles);
+        ta_n += s->prach_preambles;
+        o->prach_preambles += s->prach_preambles;
+        if (s->prach_ta_max_tc > o->prach_ta_max_tc) o->prach_ta_max_tc = s->prach_ta_max_tc;
+        o->ul_lag_avg_slots = weighted(o->ul_lag_avg_slots, o->ul_lag_nof, s->ul_lag_avg_slots, s->ul_lag_nof);
+        o->ul_lag_nof += s->ul_lag_nof;
+        if (s->ul_lag_max_slots > o->ul_lag_max_slots) o->ul_lag_max_slots = s->ul_lag_max_slots;
+        o->err_ind += s->err_ind;
+    }
+}
+
+/* CU-CP part of the extension (version 6), reduced to one CSV row. */
+static void fill_cucp_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
+{
+    const struct aurora_metrics_ext *x = &m->ext;
+    e->cucp_present = x->version >= 6 && x->size >= offsetof(struct aurora_metrics_ext, ngap_amf) + sizeof(x->ngap_amf);
+    if (!e->cucp_present)
+        return;
+    e->rrc                      = x->rrc;
+    e->meas_reports             = x->meas_reports;
+    e->meas_neigh_reports       = x->meas_neigh_reports;
+    e->meas_serving_rsrp        = x->meas_serving_rsrp;
+    e->meas_serving_rsrq        = x->meas_serving_rsrq;
+    e->meas_serving_sinr        = x->meas_serving_sinr;
+    e->meas_neigh_best_nof      = x->meas_neigh_best_nof;
+    e->meas_neigh_best_rsrp_avg = x->meas_neigh_best_rsrp_avg;
+    e->meas_ho_margin_nof       = x->meas_ho_margin_nof;
+    e->meas_ho_margin_rsrp_avg  = x->meas_ho_margin_rsrp_avg;
+    for (int i = 0; i < MAX_NO_UEs; i++)
+        if (x->ue_meas[i].valid && x->ue_meas[i].nof_reports)
+            e->meas_ues++;
+
+    uint64_t dus[MAX_NO_UEs];
+    uint32_t nof_dus = 0;
+    for (int i = 0; i < MAX_NO_UEs && i < (int)x->cucp_ue_count; i++) {
+        const aurora_cucp_ue_t *u = &x->cucp_ue[i];
+        if (!u->valid)
+            continue;
+        e->cucp_ues++;
+        if (u->rrc_state == AURORA_RRC_STATE_CONNECTED) e->cucp_ues_connected++;
+        if (u->rrc_state == AURORA_RRC_STATE_INACTIVE) e->cucp_ues_inactive++;
+        uint32_t k = 0;
+        while (k < nof_dus && dus[k] != u->gnb_du_id) k++;
+        if (k == nof_dus) dus[nof_dus++] = u->gnb_du_id;
+    }
+    e->cucp_dus_with_ues   = nof_dus;
+    e->cucp_active_imeisvs = x->cucp_imeisv_count;
+    e->cucp_cell_count     = x->cucp_cell_count < AURORA_MAX_CUCP_CELLS ? x->cucp_cell_count : AURORA_MAX_CUCP_CELLS;
+    memcpy(e->cucp_cell, x->cucp_cell, sizeof(e->cucp_cell));
+
+    static const int cause_start[6] = {AURORA_NGAP_CAUSE_RADIO_NETWORK, AURORA_NGAP_CAUSE_TRANSPORT,
+                                       AURORA_NGAP_CAUSE_NAS,           AURORA_NGAP_CAUSE_PROTOCOL,
+                                       AURORA_NGAP_CAUSE_MISC,          AURORA_NGAP_NOF_CAUSES};
+    for (int i = 0; i < AURORA_MAX_AMFS && i < (int)x->ngap_amf_count; i++) {
+        const aurora_ngap_amf_t *a = &x->ngap_amf[i];
+        if (!a->valid)
+            continue;
+        e->ngap_amfs++;
+        e->ngap_amfs_connected      += a->connected ? 1 : 0;
+        e->ngap_amf_up_events       += a->up_events;
+        e->ngap_amf_down_events     += a->down_events;
+        e->ngap_pdu_requested       += a->pdu_requested;
+        e->ngap_pdu_setup           += a->pdu_setup;
+        e->ngap_pdu_failed          += a->pdu_failed;
+        e->ngap_pdu_requested_total += a->pdu_requested_total;
+        e->ngap_pdu_setup_total     += a->pdu_setup_total;
+        e->ngap_pdu_failed_total    += a->pdu_failed_total;
+        e->ngap_cn_paging           += a->cn_paging;
+        for (int g = 0; g < 5; g++)
+            for (int k = cause_start[g]; k < cause_start[g + 1]; k++)
+                e->ngap_pdu_failed_cause[g] += a->pdu_failed_by_cause[k];
+    }
+}
+
+/* RLC and PDCP cell totals over the active bearers; the extension version 5 part only when the producer publishes it.
+ * DRB byte counts skip the SRB slots (rb < 4). */
+static void fill_rlc_pdcp_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
+{
+    const struct aurora_metrics_ext *x = &m->ext;
+    e->interval_ms       = m->collection_interval_ms;
+    e->rlc_pdcp_present = x->version >= 5 &&
+                          x->size >= offsetof(struct aurora_metrics_ext, pdcp_ul_lat_max_us) + sizeof(x->pdcp_ul_lat_max_us);
+    for (int i = 0; i < MAX_NO_UEs; i++) {
+        for (int rb = 0; rb < MAX_RBS_PER_UE; rb++) {
+            const aurora_rlc_radio_bearer_stats_t *r = &m->rlc_rb_stats[i][rb];
+            if (r->rnti != 0) {
+                e->rlc_txsdu_pkts += r->txsdu_pkts;
+                e->rlc_rxsdu_pkts += r->rxsdu_pkts;
+                e->rlc_txpdu_pkts += r->txpdu_pkts;
+                e->rlc_rxpdu_pkts += r->rxpdu_pkts;
+                if (rb >= 4) {
+                    e->rlc_drb_txsdu_bytes += r->txsdu_bytes;
+                    e->rlc_drb_rxsdu_bytes += r->rxsdu_bytes;
+                }
+                const aurora_rlc_rb_ext_t *re = &x->rlc_rb_ext[i][rb];
+                if (e->rlc_pdcp_present && re->rnti == r->rnti) {
+                    e->rlc_tx_sdu_dropped      += re->tx_sdu_dropped;
+                    e->rlc_tx_sdu_discarded    += re->tx_sdu_discarded;
+                    e->rlc_tx_discard_failures += re->tx_sdu_discard_failures;
+                    e->rlc_rx_pdu_malformed    += re->rx_pdu_malformed;
+                    e->rlc_tx_sdu_lat_nof      += re->tx_sdu_lat_nof;
+                    e->rlc_tx_sdu_lat_sum_us   += (double)re->tx_sdu_lat_avg_us * re->tx_sdu_lat_nof;
+                    e->rlc_rx_sdu_lat_nof      += re->rx_sdu_lat_nof;
+                    e->rlc_rx_sdu_lat_sum_us   += (double)re->rx_sdu_lat_avg_us * re->rx_sdu_lat_nof;
+                    if (re->tx_sdu_lat_max_us > e->rlc_tx_sdu_lat_max_us) e->rlc_tx_sdu_lat_max_us = re->tx_sdu_lat_max_us;
+                    if (re->rx_sdu_lat_max_us > e->rlc_rx_sdu_lat_max_us) e->rlc_rx_sdu_lat_max_us = re->rx_sdu_lat_max_us;
+                }
+            }
+            const aurora_pdcp_radio_bearer_stats_t *p = &m->pdcp_rb_stats[i][rb];
+            if (p->rnti != 0) {
+                if (rb >= 4) {
+                    e->pdcp_drb_txsdu_bytes += p->txsdu_bytes;
+                    e->pdcp_drb_rxsdu_bytes += p->rxsdu_bytes;
+                }
+                const aurora_pdcp_rb_ext_t *pe = &x->pdcp_rb_ext[i][rb];
+                if (e->rlc_pdcp_present && pe->rnti == p->rnti)
+                    e->pdcp_rx_integrity_failed += pe->rx_integrity_failed;
+            }
+        }
+    }
+    if (!e->rlc_pdcp_present)
+        return;
+    memcpy(e->rlc_pull_lat_hist, x->rlc_pull_lat_hist, sizeof(e->rlc_pull_lat_hist));
+    e->rlc_pull_lat_nof    = x->rlc_pull_lat_nof;
+    e->rlc_pull_lat_avg_ns = x->rlc_pull_lat_avg_ns;
+    e->rlc_pull_lat_max_ns = x->rlc_pull_lat_max_ns;
+    e->pdcp_tx_cpu_pct     = x->pdcp_tx_cpu_pct;
+    e->pdcp_rx_cpu_pct     = x->pdcp_rx_cpu_pct;
+    e->pdcp_cpu_pct        = x->pdcp_cpu_pct;
+    e->pdcp_dl_lat_nof     = x->pdcp_dl_lat_nof;
+    e->pdcp_dl_lat_avg_us  = x->pdcp_dl_lat_avg_us;
+    e->pdcp_ul_lat_nof     = x->pdcp_ul_lat_nof;
+    e->pdcp_ul_lat_avg_us  = x->pdcp_ul_lat_avg_us;
+}
+
+static void fill_bufpool_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
+{
+    const struct aurora_metrics_ext *x = &m->ext;
+    if (x->version < 8 || x->size < offsetof(struct aurora_metrics_ext, bufpool_central_cache_min_segments) +
+                                        sizeof(x->bufpool_central_cache_min_segments))
+        return;
+    e->bufpool_present     = 1;
+    e->bufpool_capacity    = x->bufpool_capacity_segments;
+    e->bufpool_free        = x->bufpool_free_segments_approx;
+    e->bufpool_central     = x->bufpool_central_cache_segments;
+    e->bufpool_central_min = x->bufpool_central_cache_min_segments;
+}
+
+static void fill_v9_snapshot(ext_snap_t *e, const struct aurora_metrics *m)
+{
+    const struct aurora_metrics_ext *x = &m->ext;
+    if (x->version < 9 || x->size < offsetof(struct aurora_metrics_ext, ho_du_overflow) + sizeof(x->ho_du_overflow))
+        return;
+    e->ho_du_overflow_present = 1;
+    e->ho_du_overflow         = x->ho_du_overflow;
 }
 
 static void fill_snapshot(snapshot_t *s, const struct aurora_metrics *m)
 {
     memset(s, 0, sizeof(*s));
     fill_ext_snapshot(&s->ext, m);
+    fill_rlc_pdcp_snapshot(&s->ext, m);
+    fill_cucp_snapshot(&s->ext, m);
+    fill_l1_fapi_snapshot(&s->ext, m);
+    fill_bufpool_snapshot(&s->ext, m);
+    fill_v9_snapshot(&s->ext, m);
+    s->ext.sched_latency_avg_us = m->sched_loop_avg_us;
+    s->ext.sched_latency_max_us = m->sched_loop_max_us;
     fill_f1_snapshot(&s->f1, m);
     s->timestamp_us = m->timestamp_us;
     s->ran_type = m->ran_type;
@@ -871,13 +1187,10 @@ typedef struct {
                         * per-UE RLC (13), and the aggregator-derived half of KPM (8) + RC cell
                         * quality (11) -- everything driven by aurora_recompute_ue_aggregates(),
                         * whose own guard is GNB/DU only (aurora.c) */
-    bool kpm_pdcp_bitrate; /* KPM items 9/10 (DRB.PdcpSduBitrateDl/Ul) -- computed *inside* the
-                        * GNB/DU-gated aggregator from pdcp_rb_stats, which is itself only
-                        * populated on non-DU roles -- so in a CU/DU-split deployment these two
-                        * columns can never be non-zero on ANY role, only in monolithic RAN_GNB.
-                        * Pre-existing upstream gap (aurora.c's aggregator, not this reader);
-                        * gated to GNB only here to reflect what the code actually does rather
-                        * than what AURORA.md's per-metric table claims. */
+    bool kpm_pdcp_bitrate; /* KPM items 9/10 (DRB.PdcpSduBitrateDl/Ul, kbit/s) at their OAI position, gNB
+                        * only. OCUDU computes them on every role with user-plane PDCP (publish_pdcp ->
+                        * publish_aggregates), so the CU and CU-UP get the same two columns at the end of
+                        * the row (kpm_pdcp_bitrate_split); the OAI aggregator had them on the gNB only. */
     bool pdcp;        /* per-UE PDCP (Group 14) -- aurora_pdcp.c guard: GNB, CU, CU-UP, CU-CP */
     bool gtp;         /* per-UE GTP (Group 15) -- no GTP-U on DU or CU-CP (AURORA.md) */
     bool handover;    /* rc0_ho_* (Group 11) -- aurora_update_rc_handover() has no guard of its
@@ -886,6 +1199,9 @@ typedef struct {
                         * event (handover), so applies whenever either does */
     bool f1c;         /* F1-C (F1AP): roles with a DU or a CU-CP */
     bool f1u;         /* F1-U (NR-U): roles with a DU or a CU-UP */
+    bool kpm_pdcp_bitrate_split; /* KPM items 9/10 on the CU / CU-UP of a split deployment, appended after the
+                        * extension columns so that the earlier columns of these roles keep their position */
+    bool cucp;        /* CU-CP RRC, measurement report, UE, cell and NGAP columns (extension version 6) */
 } csv_gates_t;
 
 static csv_gates_t compute_csv_gates(ran_type_t rt)
@@ -901,6 +1217,8 @@ static csv_gates_t compute_csv_gates(ran_type_t rt)
     g.rc_cell_count = g.mac || g.handover;
     g.f1c      = (rt == RAN_GNB || rt == RAN_DU || rt == RAN_CU || rt == RAN_CU_CP);
     g.f1u      = (rt == RAN_GNB || rt == RAN_DU || rt == RAN_CU || rt == RAN_CU_UP);
+    g.kpm_pdcp_bitrate_split = (rt == RAN_CU || rt == RAN_CU_UP);
+    g.cucp     = (rt == RAN_GNB || rt == RAN_CU || rt == RAN_CU_CP);
     return g;
 }
 
@@ -936,6 +1254,18 @@ static void write_f1_csv_row(FILE *fp, const csv_gates_t *g, const f1_snap_t *f)
 #undef F1_VALUE
 }
 
+/* sched_<name>_* delay columns, indexed by AURORA_SCHED_DELAY_*. */
+static const char *const k_sched_delay_cols[AURORA_SCHED_DELAY_KINDS] = {
+    "ce_delay", "crc_delay", "pusch_harq_delay", "pucch_harq_delay", "sr_to_pusch_delay", "pdsch_distance",
+    "pusch_distance", "srb0_flush_delay", "srb1_flush_delay"};
+/* duh_<name>_* latency columns, in ext_snap_t.duh_lat order. */
+static const char *const k_duh_stage_cols[8] = {"wall",    "dequeue", "sched",        "dl_tti",
+                                                "tx_data", "ul_tti",  "slot_ind_gap", "rlc_pull"};
+/* sched_err_ind_<name> columns: the SCF error codes a P7 request can trigger; "other" sums every other code. */
+#define SCHED_ERR_CODE_COLS 6
+static const struct { const char *name; int code; } k_sched_err_code_cols[SCHED_ERR_CODE_COLS] = {
+    {"out_of_sync", 3}, {"slot_err", 4}, {"invalid_sfn", 6}, {"ul_dci_err", 7}, {"tx_err", 8}, {"other", -1}};
+
 /* OCUDU extension columns, appended after every OAI column so existing column positions never move. */
 #define AGG3(f) f "_min," f "_max," f "_avg"
 static void write_ext_csv_header(FILE *fp, const csv_gates_t *g)
@@ -960,9 +1290,65 @@ static void write_ext_csv_header(FILE *fp, const csv_gates_t *g)
     }
     if (g->handover) {
         fprintf(fp, ",ho_prep_attempts,ho_prep_success,ho_prep_attempts_total,ho_prep_success_total,ho_du_count");
-        for (int k = 0; k < EXT_CSV_HO_DUS; k++)
+        for (int k = 0; k < g_csv_ho_dus; k++)
             fprintf(fp, ",ho_du%d_id,ho_du%d_attempts,ho_du%d_success,ho_du%d_attempts_total,ho_du%d_success_total,"
                         "ho_du%d_success_rate", k, k, k, k, k, k);
+    }
+    if (g->mac) {
+        /* Scheduler (sched_) and DU-high MAC slot processing (duh_). */
+        fprintf(fp, ",sched_latency_avg_us,sched_latency_max_us");
+        for (int k = 0; k < AURORA_SCHED_LAT_BINS; k++) fprintf(fp, ",sched_latency_hist_%d", k);
+        fprintf(fp, ",sched_failed_dl_pdcch,sched_failed_ul_pdcch,sched_failed_common_dl_pdcch"
+                    ",sched_failed_common_ul_pdcch,sched_failed_uci_allocs,sched_failed_fallback_uci"
+                    ",sched_ue_reconf_count");
+        fprintf(fp, ",sched_err_ind_total");
+        for (int k = 0; k < SCHED_ERR_CODE_COLS; k++) fprintf(fp, ",sched_err_ind_%s", k_sched_err_code_cols[k].name);
+        fprintf(fp, ",sched_err_ind_dl_tti,sched_err_ind_ul_tti,sched_err_ind_ul_dci,sched_err_ind_tx_data"
+                    ",sched_err_ind_other_msg");
+        for (int k = 0; k < AURORA_SCHED_DELAY_KINDS; k++)
+            fprintf(fp, ",sched_%s_nof,sched_%s_avg_ms,sched_%s_max_ms", k_sched_delay_cols[k], k_sched_delay_cols[k],
+                    k_sched_delay_cols[k]);
+        for (int k = 0; k < 8; k++)
+            fprintf(fp, ",duh_%s_nof,duh_%s_avg_us,duh_%s_min_us,duh_%s_max_us", k_duh_stage_cols[k],
+                    k_duh_stage_cols[k], k_duh_stage_cols[k], k_duh_stage_cols[k]);
+        fprintf(fp, ",duh_slots,duh_vol_ctxsw,duh_invol_ctxsw,duh_cpu_pct"
+                    ",duh_ul_pdus,duh_ul_decode_avg_us,duh_ul_decode_min_us,duh_ul_decode_max_us");
+    }
+    if (g->mac) {
+        /* RLC cell totals over the bearers (extension version 5 for the drop/latency columns). */
+        fprintf(fp, ",rlc_txsdu_pkts,rlc_rxsdu_pkts,rlc_txpdu_pkts,rlc_rxpdu_pkts,rlc_dl_mbps,rlc_ul_mbps"
+                    ",rlc_tx_sdu_dropped,rlc_tx_sdu_discarded,rlc_tx_discard_failures,rlc_rx_pdu_malformed"
+                    ",rlc_pdu_integrity_pct,rlc_tx_sdu_lat_avg_us,rlc_tx_sdu_lat_max_us,rlc_rx_sdu_lat_avg_us"
+                    ",rlc_rx_sdu_lat_max_us,rlc_pull_lat_nof,rlc_pull_lat_avg_ns,rlc_pull_lat_max_ns");
+        for (int k = 0; k < AURORA_RLC_PULL_LAT_BINS; k++) fprintf(fp, ",rlc_pull_lat_hist_%d", k);
+    }
+    if (g->pdcp) {
+        fprintf(fp, ",pdcp_tx_cpu_pct,pdcp_rx_cpu_pct,pdcp_cpu_pct,pdcp_dl_mbps,pdcp_ul_mbps"
+                    ",pdcp_dl_mbps_per_cpu_pct,pdcp_ul_mbps_per_cpu_pct,pdcp_dl_lat_avg_us,pdcp_ul_lat_avg_us"
+                    ",pdcp_lat_diff_us,pdcp_rx_integrity_failed,pdcp_thp_asymmetry,pdcp_dl_active,pdcp_ul_active"
+                    ",pdcp_fully_active");
+    }
+    if (g->kpm_pdcp_bitrate_split)
+        fprintf(fp, ",kpm_DRB.PdcpSduBitrateDl,kpm_DRB.PdcpSduBitrateUl");
+    if (g->cucp) {
+        /* CU-CP (extension version 6), after every earlier extension column. */
+        fprintf(fp, ",rrc_reest_attempts,rrc_reest_success_ctx,rrc_reest_success_noctx"
+                    ",rrc_reest_attempts_total,rrc_reest_success_ctx_total,rrc_reest_success_noctx_total"
+                    ",rrc_conn_cur,rrc_conn_mean,rrc_conn_max,rrc_inactive_cur,rrc_inactive_mean,rrc_inactive_max");
+        fprintf(fp, ",meas_reports,meas_ues");
+        static const char *const mq[] = {"rsrp", "rsrq", "sinr"};
+        for (int k = 0; k < 3; k++)
+            fprintf(fp, ",meas_serving_%s_nof,meas_serving_%s_avg,meas_serving_%s_min,meas_serving_%s_max", mq[k],
+                    mq[k], mq[k], mq[k]);
+        fprintf(fp, ",meas_neigh_reports,meas_neigh_best_rsrp_avg,meas_neigh_best_minus_serving_rsrp_avg");
+        fprintf(fp, ",cucp_ues,cucp_ues_connected,cucp_ues_inactive,cucp_dus_with_ues,cucp_active_imeisvs,cucp_cells");
+        for (int k = 0; k < g_csv_cucp_cells; k++)
+            fprintf(fp, ",cucp_cell%d_du_id,cucp_cell%d_nci,cucp_cell%d_pci", k, k, k);
+        fprintf(fp, ",ngap_amfs,ngap_amfs_connected,ngap_amf_up_events,ngap_amf_down_events"
+                    ",ngap_pdu_requested,ngap_pdu_setup,ngap_pdu_failed"
+                    ",ngap_pdu_requested_total,ngap_pdu_setup_total,ngap_pdu_failed_total,ngap_pdu_setup_success_rate"
+                    ",ngap_pdu_failed_cause_radio_network,ngap_pdu_failed_cause_transport,ngap_pdu_failed_cause_nas"
+                    ",ngap_pdu_failed_cause_protocol,ngap_pdu_failed_cause_misc,ngap_cn_paging");
     }
 }
 #undef AGG3
@@ -985,6 +1371,128 @@ static void format_anomaly_label(const ext_snap_t *e, char *out, size_t out_sz)
 static void write_agg3(FILE *fp, const agg_t *a)
 {
     fprintf(fp, ",%.2f,%.2f,%.2f", a->n ? a->min : 0.0, a->n ? a->max : 0.0, agg_avg(a));
+}
+
+/* Writes one CSV value, or an empty field (left out of InfluxDB) when !present. */
+static void write_opt(FILE *fp, int present, const char *fmt, double v)
+{
+    if (!present) {
+        fputc(',', fp);
+        return;
+    }
+    fputc(',', fp);
+    fprintf(fp, fmt, v);
+}
+
+static double mbps(uint64_t bytes, uint32_t interval_ms)
+{
+    return interval_ms ? (double)bytes * 8.0 / ((double)interval_ms * 1000.0) : 0.0;
+}
+
+static void write_rlc_pdcp_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *e, const double *kpm)
+{
+    const int v5 = e->rlc_pdcp_present;
+    if (g->mac) {
+        fprintf(fp, ",%lu,%lu,%lu,%lu", (unsigned long)e->rlc_txsdu_pkts, (unsigned long)e->rlc_rxsdu_pkts,
+                (unsigned long)e->rlc_txpdu_pkts, (unsigned long)e->rlc_rxpdu_pkts);
+        write_opt(fp, e->interval_ms != 0, "%.3f", mbps(e->rlc_drb_txsdu_bytes, e->interval_ms));
+        write_opt(fp, e->interval_ms != 0, "%.3f", mbps(e->rlc_drb_rxsdu_bytes, e->interval_ms));
+        write_opt(fp, v5, "%.0f", (double)e->rlc_tx_sdu_dropped);
+        write_opt(fp, v5, "%.0f", (double)e->rlc_tx_sdu_discarded);
+        write_opt(fp, v5, "%.0f", (double)e->rlc_tx_discard_failures);
+        write_opt(fp, v5, "%.0f", (double)e->rlc_rx_pdu_malformed);
+        /* Share of the received PDUs that were not malformed; empty without RX traffic. */
+        write_opt(fp, v5 && e->rlc_rxpdu_pkts > 0, "%.4f",
+                  e->rlc_rxpdu_pkts ? 100.0 * (1.0 - (double)e->rlc_rx_pdu_malformed / (double)e->rlc_rxpdu_pkts) : 0);
+        write_opt(fp, v5 && e->rlc_tx_sdu_lat_nof, "%.2f",
+                  e->rlc_tx_sdu_lat_nof ? e->rlc_tx_sdu_lat_sum_us / (double)e->rlc_tx_sdu_lat_nof : 0);
+        write_opt(fp, v5 && e->rlc_tx_sdu_lat_nof, "%.0f", (double)e->rlc_tx_sdu_lat_max_us);
+        write_opt(fp, v5 && e->rlc_rx_sdu_lat_nof, "%.2f",
+                  e->rlc_rx_sdu_lat_nof ? e->rlc_rx_sdu_lat_sum_us / (double)e->rlc_rx_sdu_lat_nof : 0);
+        write_opt(fp, v5 && e->rlc_rx_sdu_lat_nof, "%.0f", (double)e->rlc_rx_sdu_lat_max_us);
+        write_opt(fp, v5, "%.0f", (double)e->rlc_pull_lat_nof);
+        write_opt(fp, v5 && e->rlc_pull_lat_nof, "%.0f", (double)e->rlc_pull_lat_avg_ns);
+        write_opt(fp, v5 && e->rlc_pull_lat_nof, "%.0f", (double)e->rlc_pull_lat_max_ns);
+        for (int k = 0; k < AURORA_RLC_PULL_LAT_BINS; k++)
+            write_opt(fp, v5, "%.0f", (double)e->rlc_pull_lat_hist[k]);
+    }
+    if (g->pdcp) {
+        const double dl     = mbps(e->pdcp_drb_txsdu_bytes, e->interval_ms);
+        const double ul     = mbps(e->pdcp_drb_rxsdu_bytes, e->interval_ms);
+        const int    has_iv = e->interval_ms != 0;
+        write_opt(fp, v5, "%.4f", (double)e->pdcp_tx_cpu_pct);
+        write_opt(fp, v5, "%.4f", (double)e->pdcp_rx_cpu_pct);
+        write_opt(fp, v5, "%.4f", (double)e->pdcp_cpu_pct);
+        write_opt(fp, has_iv, "%.3f", dl);
+        write_opt(fp, has_iv, "%.3f", ul);
+        /* Mbps per % of one core; empty without CPU use. */
+        write_opt(fp, v5 && has_iv && e->pdcp_tx_cpu_pct > 0, "%.3f", e->pdcp_tx_cpu_pct > 0 ? dl / e->pdcp_tx_cpu_pct : 0);
+        write_opt(fp, v5 && has_iv && e->pdcp_rx_cpu_pct > 0, "%.3f", e->pdcp_rx_cpu_pct > 0 ? ul / e->pdcp_rx_cpu_pct : 0);
+        write_opt(fp, v5 && e->pdcp_dl_lat_nof, "%.2f", (double)e->pdcp_dl_lat_avg_us);
+        write_opt(fp, v5 && e->pdcp_ul_lat_nof, "%.2f", (double)e->pdcp_ul_lat_avg_us);
+        write_opt(fp, v5 && e->pdcp_dl_lat_nof && e->pdcp_ul_lat_nof, "%.2f",
+                  (double)e->pdcp_dl_lat_avg_us - (double)e->pdcp_ul_lat_avg_us);
+        write_opt(fp, v5, "%.0f", (double)e->pdcp_rx_integrity_failed);
+        /* (DL - UL) / (DL + UL) in [-1, 1]; empty without traffic. */
+        write_opt(fp, has_iv && dl + ul > 0, "%.4f", dl + ul > 0 ? (dl - ul) / (dl + ul) : 0);
+        fprintf(fp, ",%d,%d,%d", e->pdcp_drb_txsdu_bytes > 0, e->pdcp_drb_rxsdu_bytes > 0,
+                e->pdcp_drb_txsdu_bytes > 0 && e->pdcp_drb_rxsdu_bytes > 0);
+    }
+    if (g->kpm_pdcp_bitrate_split)
+        fprintf(fp, ",%.2f,%.2f", kpm[8], kpm[9]);
+}
+
+/* CU-CP columns of write_ext_csv_header(); empty with a producer older than extension version 6. */
+static void write_cucp_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *e)
+{
+    if (!g->cucp)
+        return;
+    const int v6 = e->cucp_present;
+    const aurora_rrc_stats_t *r = &e->rrc;
+    const double rrc_vals[12] = {r->reest_attempts,  r->reest_success_with_ue_ctx,  r->reest_success_without_ue_ctx,
+                                 r->reest_attempts_total, r->reest_success_with_ue_ctx_total,
+                                 r->reest_success_without_ue_ctx_total, r->conn_cur, r->conn_mean, r->conn_max,
+                                 r->inactive_cur, r->inactive_mean, r->inactive_max};
+    for (int k = 0; k < 12; k++)
+        write_opt(fp, v6, (k == 7 || k == 10) ? "%.3f" : "%.0f", rrc_vals[k]);
+    write_opt(fp, v6, "%.0f", (double)e->meas_reports);
+    write_opt(fp, v6, "%.0f", (double)e->meas_ues);
+    const aurora_ul_power_t *mq[] = {&e->meas_serving_rsrp, &e->meas_serving_rsrq, &e->meas_serving_sinr};
+    for (int k = 0; k < 3; k++) {
+        write_opt(fp, v6, "%.0f", (double)mq[k]->nof);
+        write_opt(fp, v6 && mq[k]->nof, "%.2f", (double)mq[k]->avg);
+        write_opt(fp, v6 && mq[k]->nof, "%.2f", (double)mq[k]->min);
+        write_opt(fp, v6 && mq[k]->nof, "%.2f", (double)mq[k]->max);
+    }
+    write_opt(fp, v6, "%.0f", (double)e->meas_neigh_reports);
+    write_opt(fp, v6 && e->meas_neigh_best_nof, "%.2f", (double)e->meas_neigh_best_rsrp_avg);
+    write_opt(fp, v6 && e->meas_ho_margin_nof, "%.2f", (double)e->meas_ho_margin_rsrp_avg);
+    write_opt(fp, v6, "%.0f", (double)e->cucp_ues);
+    write_opt(fp, v6, "%.0f", (double)e->cucp_ues_connected);
+    write_opt(fp, v6, "%.0f", (double)e->cucp_ues_inactive);
+    write_opt(fp, v6, "%.0f", (double)e->cucp_dus_with_ues);
+    write_opt(fp, v6, "%.0f", (double)e->cucp_active_imeisvs);
+    write_opt(fp, v6, "%.0f", (double)e->cucp_cell_count);
+    for (int k = 0; k < g_csv_cucp_cells; k++) {
+        const aurora_cucp_cell_t *c = &e->cucp_cell[k];
+        const int present = v6 && k < (int)e->cucp_cell_count && c->valid;
+        if (present)
+            fprintf(fp, ",%llu,%llu,%u", (unsigned long long)c->gnb_du_id, (unsigned long long)c->nci,
+                    (unsigned)c->pci);
+        else
+            fprintf(fp, ",,,");
+    }
+    const double ngap_vals[10] = {e->ngap_amfs, e->ngap_amfs_connected, e->ngap_amf_up_events, e->ngap_amf_down_events,
+                                  (double)e->ngap_pdu_requested, (double)e->ngap_pdu_setup, (double)e->ngap_pdu_failed,
+                                  (double)e->ngap_pdu_requested_total, (double)e->ngap_pdu_setup_total,
+                                  (double)e->ngap_pdu_failed_total};
+    for (int k = 0; k < 10; k++)
+        write_opt(fp, v6, "%.0f", ngap_vals[k]);
+    write_opt(fp, v6 && e->ngap_pdu_requested_total, "%.4f",
+              e->ngap_pdu_requested_total ? (double)e->ngap_pdu_setup_total / (double)e->ngap_pdu_requested_total : 0);
+    for (int k = 0; k < 5; k++)
+        write_opt(fp, v6, "%.0f", (double)e->ngap_pdu_failed_cause[k]);
+    write_opt(fp, v6, "%.0f", (double)e->ngap_cn_paging);
 }
 
 static void write_ext_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *e)
@@ -1013,12 +1521,190 @@ static void write_ext_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *
     if (g->handover) {
         fprintf(fp, ",%u,%u,%u,%u,%u", e->ho_prep_attempts, e->ho_prep_success, e->ho_prep_attempts_total,
                 e->ho_prep_success_total, e->ho_du_count);
-        for (int k = 0; k < EXT_CSV_HO_DUS; k++) {
+        for (int k = 0; k < g_csv_ho_dus; k++) {
             const aurora_du_ho_stats_t *d = &e->ho_du[k];
             fprintf(fp, ",%lu,%u,%u,%u,%u,%.4f", (unsigned long)d->gnb_du_id, d->exec_attempts, d->exec_success,
                     d->exec_attempts_total, d->exec_success_total, d->exec_success_rate);
         }
     }
+    if (g->mac) {
+        fprintf(fp, ",%.2f,%lu", (double)e->sched_latency_avg_us, (unsigned long)e->sched_latency_max_us);
+        for (int k = 0; k < AURORA_SCHED_LAT_BINS; k++) fprintf(fp, ",%u", e->sched_latency_hist[k]);
+        const aurora_sched_failed_t *f = &e->sched_failed;
+        fprintf(fp, ",%u,%u,%u,%u,%u,%u,%u", f->dl_pdcch, f->ul_pdcch, f->common_dl_pdcch, f->common_ul_pdcch, f->uci,
+                f->fallback_uci, e->sched_ue_reconf);
+        const aurora_fapi_err_ind_t *ei = &e->sched_err_ind;
+        fprintf(fp, ",%u", ei->total);
+        uint32_t named = 0;
+        for (int k = 0; k < SCHED_ERR_CODE_COLS; k++) {
+            if (k_sched_err_code_cols[k].code >= 0) {
+                uint32_t v = ei->by_code[k_sched_err_code_cols[k].code];
+                named += v;
+                fprintf(fp, ",%u", v);
+            } else {
+                fprintf(fp, ",%u", ei->total >= named ? ei->total - named : 0);
+            }
+        }
+        fprintf(fp, ",%u,%u,%u,%u,%u", ei->by_msg[AURORA_FAPI_ERR_MSG_DL_TTI], ei->by_msg[AURORA_FAPI_ERR_MSG_UL_TTI],
+                ei->by_msg[AURORA_FAPI_ERR_MSG_UL_DCI], ei->by_msg[AURORA_FAPI_ERR_MSG_TX_DATA],
+                ei->by_msg[AURORA_FAPI_ERR_MSG_OTHER]);
+        for (int k = 0; k < AURORA_SCHED_DELAY_KINDS; k++) {
+            const aurora_delay_t *d = &e->sched_delay[k];
+            fprintf(fp, ",%u,%.3f,%.3f", d->nof, (double)d->avg_ms, (double)d->max_ms);
+        }
+        for (int k = 0; k < 8; k++) {
+            const aurora_lat_t *l = &e->duh_lat[k];
+            fprintf(fp, ",%u,%.3f,%.3f,%.3f", l->nof, (double)l->avg_us, (double)l->min_us, (double)l->max_us);
+        }
+        fprintf(fp, ",%u,%u,%u,%.2f,%u,%.3f,%.3f,%.3f", e->duh_slots, e->duh_vol_ctxsw, e->duh_invol_ctxsw,
+                (double)e->duh_cpu_pct, e->duh_ul_pdus, (double)e->duh_ul_decode.avg_us,
+                (double)e->duh_ul_decode.min_us, (double)e->duh_ul_decode.max_us);
+    }
+}
+
+/* L1 FAPI P7 boundary columns (extension version 7), after every earlier extension column. */
+static const char *const k_l1_fapi_dl_cols[AURORA_L1_FAPI_DL_PDU_TYPES] = {"pdcch", "pdsch", "csi_rs", "ssb", "prs"};
+static const char *const k_l1_fapi_ul_cols[AURORA_L1_FAPI_UL_PDU_TYPES] = {"prach", "pusch", "pucch", "srs"};
+
+static void write_l1_fapi_csv_header(FILE *fp, const csv_gates_t *g)
+{
+    if (!g->mac)
+        return;
+    fprintf(fp, ",l1_fapi_sectors,l1_fapi_slot_ind,l1_fapi_slot_missed,l1_fapi_slot_non_advancing"
+                ",l1_fapi_slot_interval_avg_ns,l1_fapi_slot_interval_min_ns,l1_fapi_slot_interval_max_ns"
+                ",l1_fapi_slot_jitter_avg_ns,l1_fapi_slot_jitter_max_ns"
+                ",l1_fapi_dl_tti_req,l1_fapi_ul_tti_req,l1_fapi_ul_dci_req,l1_fapi_tx_data_req");
+    for (int k = 0; k < AURORA_L1_FAPI_DL_PDU_TYPES; k++) fprintf(fp, ",l1_fapi_dl_%s_pdus", k_l1_fapi_dl_cols[k]);
+    for (int k = 0; k < AURORA_L1_FAPI_UL_PDU_TYPES; k++) fprintf(fp, ",l1_fapi_ul_%s_pdus", k_l1_fapi_ul_cols[k]);
+    fprintf(fp, ",l1_fapi_ul_dci_pdcch_pdus,l1_fapi_tx_data_pdus,l1_fapi_tx_data_bytes"
+                ",l1_fapi_rx_data_ind,l1_fapi_rx_data_empty,l1_fapi_rx_data_bytes,l1_fapi_crc_ind,l1_fapi_crc_ko"
+                ",l1_fapi_uci_pusch_ind,l1_fapi_uci_pucch_f0f1_ind,l1_fapi_uci_pucch_f234_ind,l1_fapi_srs_ind"
+                ",l1_fapi_rach_ind,l1_fapi_prach_preambles");
+    static const char *const pw[] = {"pwr", "rssi", "snr"};
+    for (int k = 0; k < 3; k++)
+        fprintf(fp, ",l1_fapi_prach_%s_nof,l1_fapi_prach_%s_avg,l1_fapi_prach_%s_min,l1_fapi_prach_%s_max", pw[k],
+                pw[k], pw[k], pw[k]);
+    fprintf(fp, ",l1_fapi_prach_ta_avg_tc,l1_fapi_prach_ta_max_tc,l1_fapi_ul_ind_lag_avg_slots"
+                ",l1_fapi_ul_ind_lag_max_slots,l1_fapi_err_ind");
+}
+
+static void write_l1_fapi_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *e)
+{
+    if (!g->mac)
+        return;
+    const aurora_l1_fapi_sector_t *o = &e->l1_fapi;
+    fprintf(fp, ",%u,%u,%u,%u,%.1f,%u,%u,%.1f,%u,%u,%u,%u,%u", e->l1_fapi_sectors, o->slot_ind, o->slot_missed,
+            o->slot_non_advancing, (double)o->slot_interval_avg_ns, o->slot_interval_min_ns, o->slot_interval_max_ns,
+            (double)o->slot_jitter_avg_ns, o->slot_jitter_max_ns, o->dl_tti_req, o->ul_tti_req, o->ul_dci_req,
+            o->tx_data_req);
+    for (int k = 0; k < AURORA_L1_FAPI_DL_PDU_TYPES; k++) fprintf(fp, ",%u", o->dl_pdus[k]);
+    for (int k = 0; k < AURORA_L1_FAPI_UL_PDU_TYPES; k++) fprintf(fp, ",%u", o->ul_pdus[k]);
+    fprintf(fp, ",%u,%u,%lu,%u,%u,%lu,%u,%u,%u,%u,%u,%u,%u,%u", o->ul_dci_pdcch, o->tx_data_pdus,
+            (unsigned long)o->tx_data_bytes, o->rx_data_ind, o->rx_data_empty, (unsigned long)o->rx_data_bytes,
+            o->crc_ind, o->crc_ko, o->uci_ind[AURORA_L1_FAPI_UCI_PUSCH], o->uci_ind[AURORA_L1_FAPI_UCI_PUCCH_F0F1],
+            o->uci_ind[AURORA_L1_FAPI_UCI_PUCCH_F234], o->srs_ind, o->rach_ind, o->prach_preambles);
+    const aurora_ul_power_t *pw[] = {&o->prach_pwr, &o->prach_rssi, &o->prach_snr};
+    for (int k = 0; k < 3; k++)
+        fprintf(fp, ",%u,%.2f,%.2f,%.2f", pw[k]->nof, (double)pw[k]->avg, (double)pw[k]->min, (double)pw[k]->max);
+    fprintf(fp, ",%.1f,%u,%.2f,%u,%u", (double)o->prach_ta_avg_tc, o->prach_ta_max_tc, (double)o->ul_lag_avg_slots,
+            o->ul_lag_max_slots, o->err_ind);
+}
+
+/* Platform columns, after every earlier extension column: byte_buffer pool (extension version 8, every role) and
+ * the infra host power, hwmon, extra NIC and fronthaul ethtool columns (only with --infra-enabled). */
+#define CSV_HOST_PWR_COLS   AURORA_INFRA_MAX_POWER_SENSORS
+#define CSV_HOST_TEMP_COLS  8
+#define CSV_HOST_FAN_COLS   AURORA_INFRA_MAX_HWMON_FANS
+#define CSV_HOST_THERM_COLS 8 /* thermal zones 1..7; zone 0 has its own older columns */
+#define CSV_HOST_NIC_COLS   4
+#define CSV_FH_COLS         AURORA_INFRA_MAX_ETHTOOL_NICS
+
+static const char *const k_nic_cols[] = {"rx_bytes", "tx_bytes", "rx_pkts", "tx_pkts", "rx_errs",
+                                         "tx_errs",  "rx_drops", "tx_drops", "carrier_changes"};
+static const char *const k_fh_cols[]  = {"rx_bytes", "tx_bytes", "rx_pkts",  "tx_pkts",  "rx_discards",
+                                         "tx_discards", "rx_oob", "rx_crc", "rx_symerr", "rx_lenerr",
+                                         "rx_pause", "tx_pause", "link_down", "fec_corr"};
+
+static void write_platform_csv_header(FILE *fp)
+{
+    fprintf(fp, ",bufpool_capacity,bufpool_free,bufpool_central,bufpool_central_min,bufpool_used_pct");
+    if (!g_infra_metrics)
+        return;
+    fprintf(fp, ",infra_host_power_mw,infra_host_power_src");
+    for (int i = 0; i < CSV_HOST_PWR_COLS; i++) fprintf(fp, ",infra_host_pwr%d_mw", i);
+    fprintf(fp, ",infra_host_temp_max_mc");
+    for (int i = 0; i < CSV_HOST_TEMP_COLS; i++) fprintf(fp, ",infra_host_temp%d_mc", i);
+    for (int i = 0; i < CSV_HOST_FAN_COLS; i++) fprintf(fp, ",infra_host_fan%d_rpm", i);
+    for (int i = 1; i < CSV_HOST_THERM_COLS; i++) fprintf(fp, ",infra_host_thermal%d_mc", i);
+    /* nic0 rx/tx bytes, errors and carrier changes are the older columns of Group 18. */
+    fprintf(fp, ",infra_host_nic0_rx_pkts,infra_host_nic0_tx_pkts,infra_host_nic0_rx_drops,infra_host_nic0_tx_drops");
+    for (int i = 1; i < CSV_HOST_NIC_COLS; i++)
+        for (size_t k = 0; k < sizeof(k_nic_cols) / sizeof(k_nic_cols[0]); k++)
+            fprintf(fp, ",infra_host_nic%d_%s", i, k_nic_cols[k]);
+    for (int i = 0; i < CSV_FH_COLS; i++)
+        for (size_t k = 0; k < sizeof(k_fh_cols) / sizeof(k_fh_cols[0]); k++)
+            fprintf(fp, ",infra_fh%d_%s", i, k_fh_cols[k]);
+}
+
+static void write_platform_csv_row(FILE *fp, const ext_snap_t *e)
+{
+    double used_pct = e->bufpool_capacity ? 100.0 * (1.0 - (double)e->bufpool_free / (double)e->bufpool_capacity)
+                                          : 0.0;
+    if (used_pct < 0.0) used_pct = 0.0;
+    fprintf(fp, ",%lu,%lu,%lu,%lu,%.2f", (unsigned long)e->bufpool_capacity, (unsigned long)e->bufpool_free,
+            (unsigned long)e->bufpool_central, (unsigned long)e->bufpool_central_min, used_pct);
+    if (!g_infra_metrics)
+        return;
+    const aurora_host_metrics_t *h = &g_infra_metrics->host;
+
+    fprintf(fp, ",%u,%u", h->power.node_power_mw, h->power.source);
+    for (uint32_t i = 0; i < CSV_HOST_PWR_COLS; i++)
+        fprintf(fp, ",%u", (i < h->power.num && h->power.s[i].valid) ? h->power.s[i].power_mw : 0);
+    fprintf(fp, ",%d", h->hwmon.max_temp_mc);
+    for (uint32_t i = 0; i < CSV_HOST_TEMP_COLS; i++)
+        fprintf(fp, ",%d", (i < h->hwmon.num_temps && h->hwmon.temps[i].valid) ? h->hwmon.temps[i].milli_c : 0);
+    for (uint32_t i = 0; i < CSV_HOST_FAN_COLS; i++)
+        fprintf(fp, ",%u", (i < h->hwmon.num_fans && h->hwmon.fans[i].valid) ? h->hwmon.fans[i].rpm : 0);
+    for (uint32_t i = 1; i < CSV_HOST_THERM_COLS; i++)
+        fprintf(fp, ",%d", i < h->thermal.num_zones ? h->thermal.zones[i].temp_millicelsius : 0);
+
+    const aurora_host_nic_t *n0 = h->net.num_nics > 0 ? &h->net.nics[0] : NULL;
+    fprintf(fp, ",%lu,%lu,%lu,%lu", n0 ? (unsigned long)n0->rx_packets : 0UL, n0 ? (unsigned long)n0->tx_packets : 0UL,
+            n0 ? (unsigned long)n0->rx_drops : 0UL, n0 ? (unsigned long)n0->tx_drops : 0UL);
+    for (uint32_t i = 1; i < CSV_HOST_NIC_COLS; i++) {
+        aurora_host_nic_t z;
+        memset(&z, 0, sizeof(z));
+        const aurora_host_nic_t *n = i < h->net.num_nics ? &h->net.nics[i] : &z;
+        fprintf(fp, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu", (unsigned long)n->rx_bytes, (unsigned long)n->tx_bytes,
+                (unsigned long)n->rx_packets, (unsigned long)n->tx_packets, (unsigned long)n->rx_errors,
+                (unsigned long)n->tx_errors, (unsigned long)n->rx_drops, (unsigned long)n->tx_drops,
+                (unsigned long)n->carrier_changes);
+    }
+    for (uint32_t i = 0; i < CSV_FH_COLS; i++) {
+        aurora_host_ethtool_nic_t z;
+        memset(&z, 0, sizeof(z));
+        const aurora_host_ethtool_nic_t *f =
+            (i < h->ethtool.num && h->ethtool.nics[i].valid) ? &h->ethtool.nics[i] : &z;
+        fprintf(fp, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu", (unsigned long)f->rx_bytes,
+                (unsigned long)f->tx_bytes, (unsigned long)f->rx_pkts, (unsigned long)f->tx_pkts,
+                (unsigned long)f->rx_discards, (unsigned long)f->tx_discards, (unsigned long)f->rx_out_of_buffer,
+                (unsigned long)f->rx_crc_err, (unsigned long)f->rx_symbol_err, (unsigned long)f->rx_len_err,
+                (unsigned long)f->rx_pause, (unsigned long)f->tx_pause, (unsigned long)f->link_down_events,
+                (unsigned long)f->fec_corrected_bits);
+    }
+}
+
+/* Columns appended after the platform block (extension version 9). */
+static void write_v9_csv_header(FILE *fp, const csv_gates_t *g)
+{
+    if (g->handover)
+        fprintf(fp, ",ho_du_overflow");
+}
+
+static void write_v9_csv_row(FILE *fp, const csv_gates_t *g, const ext_snap_t *e)
+{
+    if (g->handover)
+        write_opt(fp, e->ho_du_overflow_present, "%.0f", (double)e->ho_du_overflow);
 }
 
 static void write_csv_header(FILE *fp, const struct aurora_metrics *m)
@@ -1288,6 +1974,11 @@ static void write_csv_header(FILE *fp, const struct aurora_metrics *m)
 
     write_f1_csv_header(fp, &g);
     write_ext_csv_header(fp, &g);
+    write_l1_fapi_csv_header(fp, &g);
+    write_platform_csv_header(fp);
+    write_v9_csv_header(fp, &g);
+    /* Aerial L1 scrape columns aerial_* (only with --aerial-metrics-url). */
+    aurora_aerial_csv_header(fp);
     /* Ground-truth label of the row, always the last column. */
     fprintf(fp, ",anomaly_label\n");
 }
@@ -1672,6 +2363,12 @@ static void write_csv_row(FILE *fp, const snapshot_t *s)
 
     write_f1_csv_row(fp, &g, &s->f1);
     write_ext_csv_row(fp, &g, &s->ext);
+    write_rlc_pdcp_csv_row(fp, &g, &s->ext, s->kpm);
+    write_cucp_csv_row(fp, &g, &s->ext);
+    write_l1_fapi_csv_row(fp, &g, &s->ext);
+    write_platform_csv_row(fp, &s->ext);
+    write_v9_csv_row(fp, &g, &s->ext);
+    aurora_aerial_csv_row(fp, s->aerial_fresh ? &s->aerial : NULL);
     char label[128];
     format_anomaly_label(&s->ext, label, sizeof(label));
     fprintf(fp, ",%s\n", label);
@@ -1756,8 +2453,16 @@ int main(int argc, char **argv)
     aurora_cfg.ran_type = RAN_GNB;
 
     char csv_path[512]    = "";
+    const char *ue_csv_path = getenv("AURORA_UE_OUTPUT");
+    const char *rb_csv_path = getenv("AURORA_RB_OUTPUT");
+    /* aurora_rlc_rb / aurora_pdcp_rb / aurora_gtp_tunnel InfluxDB points */
+    bool        influx_per_bearer = true;
+    /* aurora_ue / aurora_ue_meas / aurora_cucp_ue / aurora_handover_du InfluxDB points */
+    bool        influx_per_ue = true;
     bool print_once       = false;
     int  batch_size       = DEFAULT_BATCH_SIZE;
+    /* Aerial L1 scrape; the environment is the default, the CLI wins. */
+    aurora_aerial_cfg_t aerial_cfg = {getenv("AURORA_AERIAL_METRICS_URL"), getenv("AURORA_AERIAL_CELLS"), 0, 0};
     char *config_file     = NULL;
     bool ran_type_from_cli = false;
     /* OCUDU: outputs. Environment variables give the defaults (convenient in Kubernetes), CLI options win. */
@@ -1789,12 +2494,26 @@ int main(int argc, char **argv)
                 "  --warmup <s>         Drop the samples of the first <s> seconds after the first publication\n"
                 "                       (CSV and InfluxDB; default 0, env AURORA_WARMUP_S)\n"
                 "  --once               Print one formatted snapshot and exit\n"
+                "  --ue-output <file>   Per-UE long-format CSV: one row per active UE and interval\n"
+                "                       (InfluxDB: measurement aurora_ue, tags rnti and ue_slot;\n"
+                "                       env AURORA_UE_OUTPUT)\n"
+                "  --rb-output <file>   Per-bearer long-format CSV: one row per active RLC bearer, PDCP bearer\n"
+                "                       and GTP-U tunnel and interval (env AURORA_RB_OUTPUT)\n"
+                "  --csv-ho-dus <N>     Per-DU handover column blocks ho_du0..ho_du<N-1> (1..16, default 4)\n"
+                "  --csv-cucp-cells <N> CU-CP served cell column blocks cucp_cell0..<N-1> (1..16, default 4)\n"
                 "\nOutputs (OCUDU):\n"
                 "  --output-mode <m>    csv|influx|both (default csv, env AURORA_OUTPUT_MODE)\n"
                 "  --influx-url <url>   Telegraf socket_listener: udp://host:port, tcp://host:port or\n"
                 "                       unix:///path (default udp://127.0.0.1:8094, env AURORA_INFLUX_URL)\n"
                 "  --influx-tag <k=v>   Extra tag on every InfluxDB point, repeatable\n"
                 "                       (also env AURORA_INFLUX_TAGS=k=v,k=v)\n"
+                "  --no-influx-per-bearer  Do not send the per-bearer InfluxDB measurements aurora_rlc_rb,\n"
+                "                       aurora_pdcp_rb (tags ue_slot, rnti, rb, rbid, mode) and aurora_gtp_tunnel\n"
+                "                       (tags ue_slot, rnti, tunnel, qfi); on by default, --influx-per-bearer\n"
+                "                       turns them back on\n"
+                "  --no-influx-per-ue   Do not send the per-UE InfluxDB measurements aurora_ue, aurora_ue_meas,\n"
+                "                       aurora_cucp_ue and the per-DU aurora_handover_du; on by default,\n"
+                "                       --influx-per-ue turns them back on\n"
                 "\nInfrastructure metrics (sidecar mode):\n"
                 "  --infra-enabled yes|no     Enable infra metrics collection\n"
                 "  --infra-interval <ms>      Default infra poll interval (default 100)\n"
@@ -1811,6 +2530,17 @@ int main(int argc, char **argv)
                 "  --infra-disk-interval <ms> Disk poll interval\n"
                 "  --infra-host-interval <ms> Host metrics poll interval\n"
                 "  --infra-gpu-interval <ms>  GPU poll interval\n"
+                "  --infra-nics <if|bdf>,...  Fronthaul NICs for ethtool counters, at most 4\n"
+                "                             (env AURORA_INFRA_NICS; default none)\n"
+                "  --infra-nic-filter <p>,... Skip host NICs with these name prefixes, - = none\n"
+                "                             (env AURORA_INFRA_NIC_FILTER)\n"
+                "\nNVIDIA Aerial L1 scrape (Prometheus endpoint of cuphycontroller):\n"
+                "  --aerial-metrics-url <url> http://host:port/path, e.g. http://127.0.0.1:8081/metrics; adds the\n"
+                "                             aerial_* columns (env AURORA_AERIAL_METRICS_URL; default off)\n"
+                "  --aerial-cells <L>,...     Aerial 'cell' label values to keep, at most 8, [A-Za-z0-9]\n"
+                "                             (env AURORA_AERIAL_CELLS; default 1)\n"
+                "  --aerial-interval <ms>     Scrape period (default 1000)\n"
+                "  --aerial-timeout <ms>      Timeout of one HTTP exchange (default 300)\n"
                 "\n  --help, -h           Show this help\n",
                 argv[0], DEFAULT_BATCH_SIZE);
             return 0;
@@ -1828,6 +2558,14 @@ int main(int argc, char **argv)
             aurora_cfg.collection_interval_ms = (uint32_t)atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--output") && i + 1 < argc) {
             snprintf(csv_path, sizeof(csv_path), "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--ue-output") && i + 1 < argc) {
+            ue_csv_path = argv[++i];
+        } else if (!strcmp(argv[i], "--rb-output") && i + 1 < argc) {
+            rb_csv_path = argv[++i];
+        } else if (!strcmp(argv[i], "--influx-per-ue")) {
+            influx_per_ue = true;
+        } else if (!strcmp(argv[i], "--no-influx-per-ue")) {
+            influx_per_ue = false;
         } else if (!strcmp(argv[i], "--samples") && i + 1 < argc) {
             batch_size = atoi(argv[++i]);
             if (batch_size < 1) batch_size = 1;
@@ -1841,8 +2579,26 @@ int main(int argc, char **argv)
             if (nof_influx_cli_tags < (int)(sizeof(influx_cli_tags) / sizeof(influx_cli_tags[0])))
                 influx_cli_tags[nof_influx_cli_tags++] = argv[i + 1];
             i++;
+        } else if (!strcmp(argv[i], "--influx-per-bearer")) {
+            influx_per_bearer = true;
+        } else if (!strcmp(argv[i], "--no-influx-per-bearer")) {
+            influx_per_bearer = false;
         } else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) {
             warmup_s = atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--csv-ho-dus") && i + 1 < argc) {
+            int n = atoi(argv[++i]);
+            g_csv_ho_dus = n < 1 ? 1 : (n > AURORA_MAX_HO_DUS ? AURORA_MAX_HO_DUS : n);
+        } else if (!strcmp(argv[i], "--csv-cucp-cells") && i + 1 < argc) {
+            int n = atoi(argv[++i]);
+            g_csv_cucp_cells = n < 1 ? 1 : (n > AURORA_MAX_CUCP_CELLS ? AURORA_MAX_CUCP_CELLS : n);
+        } else if (!strcmp(argv[i], "--aerial-metrics-url") && i + 1 < argc) {
+            aerial_cfg.url = argv[++i];
+        } else if (!strcmp(argv[i], "--aerial-cells") && i + 1 < argc) {
+            aerial_cfg.cells = argv[++i];
+        } else if (!strcmp(argv[i], "--aerial-interval") && i + 1 < argc) {
+            aerial_cfg.interval_ms = (unsigned)atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--aerial-timeout") && i + 1 < argc) {
+            aerial_cfg.timeout_ms = (unsigned)atoi(argv[++i]);
         } else if (!strncmp(argv[i], "--infra-", 8)) {
             /* Parsed later by aurora_infra_parse_cli(); skip the flag and its value. */
             if (i + 1 < argc) i++;
@@ -1914,6 +2670,10 @@ int main(int argc, char **argv)
                 fprintf(stderr, "aurora_reader: infra metrics enabled\n");
         }
     }
+
+    /* Aerial L1 scrape: started before the header is rendered, which fixes the aerial_* columns. */
+    if (!print_once && aerial_cfg.url && *aerial_cfg.url && aurora_aerial_start(&aerial_cfg) != 0)
+        fprintf(stderr, "aurora_reader: Aerial L1 scrape disabled\n");
 
     /* -----------------------------------------------------------
      * --once mode: print a single formatted snapshot and exit.
@@ -2120,6 +2880,23 @@ int main(int argc, char **argv)
                            (unsigned long)d->gnb_du_id, d->exec_attempts, d->exec_success, d->exec_attempts_total,
                            d->exec_success_total, d->exec_success_rate);
                 }
+                printf("\n--- OCUDU extension: scheduler and DU-high (version 4) ---\n");
+                printf("  latency hist (50 us bins):");
+                for (int k = 0; k < AURORA_SCHED_LAT_BINS; k++) printf(" %u", e.sched_latency_hist[k]);
+                printf("\n  failed allocs: dl_pdcch=%u ul_pdcch=%u uci=%u fallback_uci=%u  ue_reconf=%u\n",
+                       e.sched_failed.dl_pdcch, e.sched_failed.ul_pdcch, e.sched_failed.uci,
+                       e.sched_failed.fallback_uci, e.sched_ue_reconf);
+                printf("  FAPI ERROR.indication: total=%u\n", e.sched_err_ind.total);
+                for (int k = 0; k < AURORA_SCHED_DELAY_KINDS; k++)
+                    if (e.sched_delay[k].nof)
+                        printf("  %s: nof=%u avg=%.3f ms max=%.3f ms\n", k_sched_delay_cols[k], e.sched_delay[k].nof,
+                               (double)e.sched_delay[k].avg_ms, (double)e.sched_delay[k].max_ms);
+                for (int k = 0; k < 8; k++)
+                    if (e.duh_lat[k].nof)
+                        printf("  duh %s: nof=%u avg=%.1f us max=%.1f us\n", k_duh_stage_cols[k], e.duh_lat[k].nof,
+                               (double)e.duh_lat[k].avg_us, (double)e.duh_lat[k].max_us);
+                printf("  DU-high cpu=%.1f%%  UL PDUs=%u decode avg=%.2f us\n", (double)e.duh_cpu_pct, e.duh_ul_pdus,
+                       (double)e.duh_ul_decode.avg_us);
             }
         }
         printf("\n--- Process resource usage (delta) ---\n");
@@ -2363,6 +3140,38 @@ int main(int argc, char **argv)
     }
     free(header);
 
+    /* Per-UE rows (OCUDU): long-format CSV and/or InfluxDB measurement aurora_ue. */
+    FILE *ue_fp = NULL;
+    if (ue_csv_path && ue_csv_path[0]) {
+        ue_fp = fopen(ue_csv_path, "w");
+        if (!ue_fp) {
+            perror("aurora_reader: cannot open per-UE CSV file");
+            return 1;
+        }
+        aurora_ue_write_csv_header(ue_fp);
+        fflush(ue_fp);
+        fprintf(stderr, "aurora_reader: writing per-UE rows to '%s'\n", ue_csv_path);
+    }
+    FILE *rb_fp = NULL;
+    if (rb_csv_path && rb_csv_path[0]) {
+        rb_fp = fopen(rb_csv_path, "w");
+        if (!rb_fp) {
+            perror("aurora_reader: cannot open per-bearer CSV file");
+            return 1;
+        }
+        aurora_rb_write_csv_header(rb_fp);
+        fflush(rb_fp);
+        fprintf(stderr, "aurora_reader: writing per-bearer rows to '%s'\n", rb_csv_path);
+    }
+    static aurora_ue_row_t ue_rows[MAX_NO_UEs];
+    static aurora_rlc_rb_rec_t  rlc_recs[AURORA_RB_MAX_RECS];
+    static aurora_pdcp_rb_rec_t pdcp_recs[AURORA_RB_MAX_RECS];
+    static aurora_gtp_rec_t     gtp_recs[AURORA_RB_MAX_RECS];
+    /* CU-CP per-UE tables and per-DU handover entries, copied under the seqlock. */
+    static aurora_ue_meas_t     meas_copy[MAX_NO_UEs];
+    static aurora_cucp_ue_t     cucp_copy[MAX_NO_UEs];
+    static aurora_du_ho_stats_t ho_du_copy[AURORA_MAX_HO_DUS];
+
     /* Install signal handler for graceful shutdown */
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
@@ -2433,7 +3242,108 @@ int main(int argc, char **argv)
         }
 
         fill_snapshot_consistent(&batch[batch_count], metrics);
+        if (aurora_aerial_enabled()) {
+            if (g_infra_metrics)
+                aurora_aerial_set_infra_gpu_power(
+                    g_infra_metrics->gpu.num_gpus > 0 ? (double)g_infra_metrics->gpu.gpus[0].power_draw_mw : -1.0);
+            batch[batch_count].aerial_fresh = aurora_aerial_take(&batch[batch_count].aerial);
+        } else {
+            batch[batch_count].aerial_fresh = 0;
+        }
         total_rows++;
+
+        const bool ue_influx = out_influx && influx_per_ue;
+        if (ue_fp || ue_influx) {
+            int      nof_ue_rows;
+            uint64_t ue_ts;
+            int      has_cucp;
+            uint32_t nof_ho_du;
+            for (;;) {
+                uint32_t seq = aurora_seq_read_begin(metrics);
+                ue_ts        = metrics->timestamp_us;
+                nof_ue_rows  = aurora_ue_collect(metrics, ue_rows);
+                has_cucp     = ue_influx && aurora_ue_has_cucp(metrics);
+                if (has_cucp) {
+                    memcpy(meas_copy, metrics->ext.ue_meas, sizeof(meas_copy));
+                    memcpy(cucp_copy, metrics->ext.cucp_ue, sizeof(cucp_copy));
+                }
+                nof_ho_du = metrics->ext.ho_du_count < AURORA_MAX_HO_DUS ? metrics->ext.ho_du_count
+                                                                         : AURORA_MAX_HO_DUS;
+                if (ue_influx)
+                    memcpy(ho_du_copy, metrics->ext.ho_du, sizeof(ho_du_copy));
+                if (!aurora_seq_read_retry(metrics, seq))
+                    break;
+            }
+            char tags[160], fields[8192];
+            for (int u = 0; u < nof_ue_rows; u++) {
+                if (ue_fp)
+                    aurora_ue_write_csv_row(ue_fp, ue_ts, &ue_rows[u]);
+                if (ue_influx &&
+                    aurora_ue_format_point(&ue_rows[u], tags, sizeof(tags), fields, sizeof(fields)) == 0)
+                    aurora_influx_send_point("aurora_ue", tags, fields, (unsigned long long)ue_ts);
+            }
+            if (ue_influx) {
+                for (uint32_t u = 0; has_cucp && u < MAX_NO_UEs; u++) {
+                    if (aurora_ue_format_meas_point(&meas_copy[u], u, tags, sizeof(tags), fields, sizeof(fields)) > 0)
+                        aurora_influx_send_point("aurora_ue_meas", tags, fields, (unsigned long long)ue_ts);
+                    if (aurora_ue_format_cucp_point(&cucp_copy[u], tags, sizeof(tags), fields, sizeof(fields)) > 0)
+                        aurora_influx_send_point("aurora_cucp_ue", tags, fields, (unsigned long long)ue_ts);
+                }
+                for (uint32_t k = 0; k < nof_ho_du; k++)
+                    if (aurora_ho_du_format_point(&ho_du_copy[k], tags, sizeof(tags), fields, sizeof(fields)) > 0)
+                        aurora_influx_send_point("aurora_handover_du", tags, fields, (unsigned long long)ue_ts);
+                aurora_influx_flush_points();
+            }
+        }
+
+        /* Per-bearer points (OCUDU): measurements aurora_rlc_rb, aurora_pdcp_rb and aurora_gtp_tunnel, and the
+         * per-bearer CSV. */
+        const bool rb_influx = out_influx && influx_per_bearer;
+        if (rb_influx || rb_fp) {
+            int      nof_rlc, nof_pdcp, nof_gtp;
+            uint64_t rb_ts;
+            uint32_t rb_interval_ms;
+            for (;;) {
+                uint32_t seq   = aurora_seq_read_begin(metrics);
+                rb_ts          = metrics->timestamp_us;
+                rb_interval_ms = metrics->collection_interval_ms;
+                nof_rlc        = aurora_rb_collect_rlc(metrics, rlc_recs);
+                nof_pdcp       = aurora_rb_collect_pdcp(metrics, pdcp_recs);
+                nof_gtp        = aurora_rb_collect_gtp(metrics, gtp_recs);
+                if (!aurora_seq_read_retry(metrics, seq))
+                    break;
+            }
+            char tags[128], fields[2048];
+            for (int b = 0; b < nof_rlc; b++) {
+                if (aurora_rb_format_rlc_point(&rlc_recs[b], rb_interval_ms, tags, sizeof(tags), fields,
+                                               sizeof(fields)) != 0)
+                    continue;
+                if (rb_influx)
+                    aurora_influx_send_point("aurora_rlc_rb", tags, fields, (unsigned long long)rb_ts);
+                if (rb_fp)
+                    aurora_rb_write_csv_row(rb_fp, rb_ts, "rlc", tags, fields);
+            }
+            for (int b = 0; b < nof_pdcp; b++) {
+                if (aurora_rb_format_pdcp_point(&pdcp_recs[b], rb_interval_ms, tags, sizeof(tags), fields,
+                                                sizeof(fields)) != 0)
+                    continue;
+                if (rb_influx)
+                    aurora_influx_send_point("aurora_pdcp_rb", tags, fields, (unsigned long long)rb_ts);
+                if (rb_fp)
+                    aurora_rb_write_csv_row(rb_fp, rb_ts, "pdcp", tags, fields);
+            }
+            for (int b = 0; b < nof_gtp; b++) {
+                if (aurora_rb_format_gtp_point(&gtp_recs[b], rb_interval_ms, tags, sizeof(tags), fields,
+                                               sizeof(fields)) != 0)
+                    continue;
+                if (rb_influx)
+                    aurora_influx_send_point("aurora_gtp_tunnel", tags, fields, (unsigned long long)rb_ts);
+                if (rb_fp)
+                    aurora_rb_write_csv_row(rb_fp, rb_ts, "gtp", tags, fields);
+            }
+            if (rb_influx)
+                aurora_influx_flush_points();
+        }
 
         /* InfluxDB: every sample at once (Telegraf batches the writes). */
         if (out_influx) {
@@ -2457,6 +3367,10 @@ int main(int argc, char **argv)
             for (int i = 0; i < batch_count; i++)
                 write_csv_row(fp, &batch[i]);
             fflush(fp);
+            if (ue_fp)
+                fflush(ue_fp);
+            if (rb_fp)
+                fflush(rb_fp);
             flush_count++;
             fprintf(stderr, "  [flush #%d]  %lu rows written  last_ts=%lu\n",
                     flush_count, total_rows, last_ts);
@@ -2481,11 +3395,14 @@ int main(int argc, char **argv)
     }
 
     if (fp) fclose(fp);
+    if (ue_fp) fclose(ue_fp);
+    if (rb_fp) fclose(rb_fp);
     free(batch);
 
     /* Shut down infrastructure metrics collector if running */
     if (g_infra_cfg.enabled)
         aurora_infra_shutdown();
+    aurora_aerial_stop();
 
     fprintf(stderr, "aurora_reader: done.  Total rows=%lu  Flushes=%d  CSV='%s'\n",
             total_rows, flush_count, out_csv ? csv_path : "(disabled)");

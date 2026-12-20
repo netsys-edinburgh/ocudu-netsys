@@ -599,7 +599,8 @@ TEST_F(cu_up_test, aurora_metrics_follow_ul_and_dl_data_flow)
   EXPECT_EQ(p.txpdu_pkts, 1U);
   EXPECT_EQ(p.rxpdu_pkts, 1U);
   EXPECT_EQ(p.rxsdu_pkts, 1U);
-  EXPECT_EQ(m.kpm_metrics[8].value, p.txsdu_bytes);
+  // DRB.PdcpSduBitrateDl in kbit/s over the one-hour collection interval.
+  EXPECT_DOUBLE_EQ(m.kpm_metrics[8].value_real, double(p.txsdu_bytes) * 8.0 / (3600 * 1000));
 
   aurora::stop();
 }

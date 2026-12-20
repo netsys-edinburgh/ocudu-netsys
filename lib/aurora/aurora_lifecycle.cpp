@@ -162,6 +162,8 @@ int aurora::start(const config& cfg)
 
   owned_state      = std::make_unique<detail::global_state>();
   owned_state->cfg = cfg;
+  // The first RRC connection interval starts now.
+  owned_state->rrc.iv_start_ns = detail::monotonic_ns();
   if (owned_state->cfg.thread_metrics_whitelist.empty()) {
     owned_state->cfg.thread_metrics_whitelist = default_thread_whitelist();
   }
@@ -172,6 +174,9 @@ int aurora::start(const config& cfg)
     return -1;
   }
   detail::init_shm_content(*m, owned_state->cfg);
+  // First buffer pool sample. Creates the pool here, not in the publisher thread, when the process has not created
+  // it yet (unit tests): building the default pool takes tens of milliseconds.
+  detail::publish_bufpool(m->ext);
   detail::shm   = m;
   detail::state.store(owned_state.get(), std::memory_order_release);
 

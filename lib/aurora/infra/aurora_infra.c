@@ -213,6 +213,8 @@ static void collect_host_metrics(uint64_t now)
     aurora_infra_procfs_collect_host_disk(&g_cfg, &g_infra->host.disk);
     aurora_infra_procfs_collect_host_net(&g_cfg, &g_infra->host.net);
     aurora_infra_procfs_collect_host_kernel(&g_cfg, &g_infra->host.kernel);
+    aurora_infra_power_collect(now, &g_infra->host.power, &g_infra->host.hwmon);
+    aurora_infra_ethtool_collect(&g_infra->host.ethtool);
 
 #ifdef AURORA_INFRA_EBPF_ENABLED
     /* carrier_changes: eBPF supersedes the procfs/sysfs value per NIC when
@@ -391,12 +393,17 @@ int aurora_infra_init(const aurora_infra_config_t *cfg)
              AURORA_INFRA_CONTAINER_NAME_LEN, "%s", g_cfg.container_name);
     g_infra->container.container_pid = g_cfg.target_pid;
 
+    /* Host sensor and fronthaul NIC discovery (once; polls only read). */
+    aurora_infra_power_init(&g_cfg);
+    aurora_infra_ethtool_init(&g_cfg, NULL);
+
     /* Start collector thread */
     g_running = 1;
     if (pthread_create(&g_collector_tid, NULL, infra_collector_thread, NULL) != 0) {
         fprintf(stderr, "AURORA_INFRA: pthread_create failed: %s\n",
                 strerror(errno));
         g_running = 0;
+        aurora_infra_ethtool_shutdown();
         return -1;
     }
     pthread_detach(g_collector_tid);
@@ -423,6 +430,7 @@ void aurora_infra_shutdown(void)
     }
 #endif
 
+    aurora_infra_ethtool_shutdown();
     g_infra = NULL;
     printf("AURORA_INFRA: Collector stopped\n");
 }

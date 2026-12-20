@@ -4,6 +4,7 @@
 
 #include "rrc_du_metrics_aggregator.h"
 #include "ocudu/adt/format.h"
+#include "ocudu/aurora/aurora.h"
 
 using namespace ocudu;
 using namespace ocucp;
@@ -17,27 +18,32 @@ rrc_du_metrics_aggregator::rrc_du_metrics_aggregator()
 void rrc_du_metrics_aggregator::aggregate_successful_rrc_setup()
 {
   connection_metrics.add_rrc_connection();
+  aurora::on_rrc_connection_change(+1, 0);
 }
 
 void rrc_du_metrics_aggregator::aggregate_successful_rrc_release(bool is_inactive)
 {
   if (is_inactive) {
     inactive_connection_metrics.remove_rrc_connection();
+    aurora::on_rrc_connection_change(0, -1);
     return;
   }
   connection_metrics.remove_rrc_connection();
+  aurora::on_rrc_connection_change(-1, 0);
 }
 
 void rrc_du_metrics_aggregator::aggregate_successful_rrc_inactive()
 {
   connection_metrics.remove_rrc_connection();
   inactive_connection_metrics.add_rrc_connection();
+  aurora::on_rrc_connection_change(-1, +1);
 }
 
 void rrc_du_metrics_aggregator::aggregate_successful_rrc_resume()
 {
   inactive_connection_metrics.remove_rrc_connection();
   connection_metrics.add_rrc_connection();
+  aurora::on_rrc_connection_change(+1, -1);
 }
 
 void rrc_du_metrics_aggregator::aggregate_attempted_connection_establishment(establishment_cause_t cause)
@@ -58,14 +64,17 @@ void rrc_du_metrics_aggregator::aggregate_failed_connection_establishment(establ
 void rrc_du_metrics_aggregator::aggregate_attempted_connection_reestablishment()
 {
   ++connection_reestablishment_metrics.attempted_rrc_connection_reestablishments;
+  aurora::on_rrc_reestablishment(aurora::rrc_reest_event::attempt);
 }
 
 void rrc_du_metrics_aggregator::aggregate_successful_connection_reestablishment(bool with_ue_context)
 {
   if (with_ue_context) {
     ++connection_reestablishment_metrics.successful_rrc_connection_reestablishments_with_ue_context;
+    aurora::on_rrc_reestablishment(aurora::rrc_reest_event::success_with_ue_ctx);
   } else {
     ++connection_reestablishment_metrics.successful_rrc_connection_reestablishments_without_ue_context;
+    aurora::on_rrc_reestablishment(aurora::rrc_reest_event::success_without_ue_ctx);
   }
 }
 

@@ -4,6 +4,7 @@
 #include "aurora_state.h"
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 using namespace ocudu;
 using namespace aurora;
@@ -58,7 +59,7 @@ void reset_mac_ue(mac_ue_acc& u)
                   &u.ulsch_dtx,     &u.dl_ok,      &u.dl_nok,       &u.ul_ok,        &u.ul_nok,         &u.wb_cqi,
                   &u.ri,            &u.pmi_x1,     &u.pmi_x2,       &u.dl_mcs,       &u.ul_mcs,         &u.dl_mcs_table,
                   &u.ul_mcs_table,  &u.dl_max_mcs, &u.dl_prb_last,  &u.ul_prb_last,  &u.dl_tbs_last,    &u.ul_tbs_last,
-                  &u.bsr,           &u.frame,      &u.slot,         &u.pusch_kos,    &u.pucch_kos}) {
+                  &u.bsr,           &u.frame,      &u.slot,         &u.pusch_kos,    &u.pucch_kos,      &u.dl_dtx}) {
     set(*a, 0U);
   }
   for (auto& r : u.dl_rounds) {
@@ -84,6 +85,9 @@ void reset_mac_ue(mac_ue_acc& u)
   }
   for (auto& c : u.invalid_uci_cnt) {
     set(c, 0U);
+  }
+  for (auto& d : u.sched_delay_us) {
+    d.reset();
   }
   set(u.ul_failure, false);
   set(u.dl_granted, false);
@@ -267,6 +271,9 @@ void aurora::on_dl_harq_feedback(unsigned ue_index, uint16_t rnti, unsigned harq
     return;
   }
   add(u->dl_nok, 1U);
+  if (status == harq_ack_status::dtx) {
+    add(u->dl_dtx, 1U);
+  }
   uint32_t n = cons.fetch_add(1, std::memory_order_relaxed) + 1;
   atomic_max(s->dl_harq_max_cons, n);
 }
@@ -533,6 +540,309 @@ void aurora::on_scheduler_slot(unsigned                  pci,
   auto lat = static_cast<uint64_t>(std::max<int64_t>(decision_latency.count(), 0));
   add(s->sched_latency_sum_us, lat);
   atomic_max(s->sched_latency_max_us, lat);
+  auto bin = std::min<uint64_t>(lat / static_cast<uint64_t>(sched_lat_hist_bin_width.count()), sched_lat_hist_bins - 1);
+  add(s->sched_lat_hist[bin], 1U);
+}
+
+void aurora::on_sched_failed_allocs(const sched_failed_allocs& failed) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  add(s->failed_dl_pdcch, uint32_t(failed.dl_pdcch));
+  add(s->failed_ul_pdcch, uint32_t(failed.ul_pdcch));
+  add(s->failed_common_dl_pdcch, uint32_t(failed.common_dl_pdcch));
+  add(s->failed_common_ul_pdcch, uint32_t(failed.common_ul_pdcch));
+  add(s->failed_uci, uint32_t(failed.uci));
+  add(s->failed_fallback_uci, uint32_t(failed.fallback_uci));
+}
+
+void aurora::on_sched_delay(unsigned ue_index, sched_delay kind, std::chrono::microseconds delay) noexcept
+{
+  auto k = static_cast<unsigned>(kind);
+  if (k >= static_cast<unsigned>(sched_delay::nof_kinds)) {
+    return;
+  }
+  if (mac_ue_acc* u = mac_ue(ue_index)) {
+    auto us = std::min<int64_t>(std::max<int64_t>(delay.count(), 0), u32_max);
+    u->sched_delay_us[k].record(uint32_t(us));
+  }
+}
+
+void aurora::on_ue_reconfigured(unsigned ue_index) noexcept
+{
+  if (global_state* s = st()) {
+    (void)ue_index;
+    add(s->ue_reconf, 1U);
+  }
+}
+
+void aurora::on_fapi_error_indication(unsigned error_code, unsigned message_id) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  // SCF error codes 0..12 keep their own counter, anything else (vendor or future codes) is "other".
+  unsigned code = error_code <= 12 ? error_code : AURORA_FAPI_ERR_CODE_OTHER;
+  unsigned msg  = AURORA_FAPI_ERR_MSG_OTHER;
+  // SCF FAPI message type IDs of DL_TTI.request, UL_TTI.request, UL_DCI.request and TX_Data.request.
+  switch (message_id) {
+    case 0x80:
+      msg = AURORA_FAPI_ERR_MSG_DL_TTI;
+      break;
+    case 0x81:
+      msg = AURORA_FAPI_ERR_MSG_UL_TTI;
+      break;
+    case 0x83:
+      msg = AURORA_FAPI_ERR_MSG_UL_DCI;
+      break;
+    case 0x84:
+      msg = AURORA_FAPI_ERR_MSG_TX_DATA;
+      break;
+    default:
+      break;
+  }
+  add(s->fapi_err_total, 1U);
+  add(s->fapi_err_code[code], 1U);
+  add(s->fapi_err_msg[msg], 1U);
+}
+
+namespace {
+
+void record_ns(stat_acc& a, std::chrono::nanoseconds d)
+{
+  a.record(uint32_t(std::min<int64_t>(std::max<int64_t>(d.count(), 0), u32_max)));
+}
+
+} // namespace
+
+void aurora::on_mac_dl_slot(const mac_slot_timing& timing) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  record_ns(s->duh_lat_ns[duh_wall], timing.wall);
+  record_ns(s->duh_lat_ns[duh_dequeue], timing.dequeue);
+  record_ns(s->duh_lat_ns[duh_sched], timing.sched);
+  const std::pair<duh_stage, const std::optional<std::chrono::nanoseconds>*> optional_stages[] = {
+      {duh_dl_tti, &timing.dl_tti},
+      {duh_tx_data, &timing.tx_data},
+      {duh_ul_tti, &timing.ul_tti},
+      {duh_slot_ind_gap, &timing.slot_ind_gap},
+      {duh_rlc_pull, &timing.rlc_pull}};
+  for (const auto& stage : optional_stages) {
+    if (stage.second->has_value()) {
+      record_ns(s->duh_lat_ns[stage.first], **stage.second);
+    }
+  }
+  add(s->duh_vol_ctxsw, timing.vol_ctxsw);
+  add(s->duh_invol_ctxsw, timing.invol_ctxsw);
+  set(s->duh_slot_dur_ns, uint64_t(std::max<int64_t>(timing.slot_duration.count(), 0)));
+}
+
+void aurora::on_mac_ul_pdu(std::chrono::nanoseconds decode) noexcept
+{
+  if (global_state* s = st()) {
+    record_ns(s->mac_ul_decode_ns, decode);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// L1 FAPI P7 boundary.
+
+namespace {
+
+/// Returns the accumulator of a FAPI sector, or nullptr when AURORA is inactive or the sector is out of range.
+fapi_sector_acc* fapi_sector(unsigned sector)
+{
+  global_state* s = st();
+  if (s == nullptr || sector >= max_rc_cells) {
+    return nullptr;
+  }
+  fapi_sector_acc& f = s->fapi_sectors[sector];
+  if (get(f.valid) == 0) {
+    set(f.valid, 1U);
+  }
+  return &f;
+}
+
+/// Wraps a slot difference into [-modulus/2, modulus/2).
+int64_t wrap_slot_diff(int64_t diff, int64_t modulus)
+{
+  diff %= modulus;
+  if (diff >= modulus / 2) {
+    diff -= modulus;
+  } else if (diff < -modulus / 2) {
+    diff += modulus;
+  }
+  return diff;
+}
+
+/// Number of slots of a slot_point at a numerology (1024 SFNs).
+int64_t slots_per_sfn_cycle(unsigned numerology)
+{
+  return int64_t{10240} << std::min(numerology, 6U);
+}
+
+uint32_t clamp_u32(int64_t v)
+{
+  return uint32_t(std::min<int64_t>(std::max<int64_t>(v, 0), u32_max));
+}
+
+} // namespace
+
+void aurora::on_fapi_slot_indication(unsigned sector, uint32_t slot_count, unsigned numerology) noexcept
+{
+  fapi_sector_acc* f = fapi_sector(sector);
+  if (f == nullptr) {
+    return;
+  }
+  const uint64_t now = monotonic_ns();
+  add(f->slot_ind, 1U);
+  set(f->numerology, uint32_t(numerology));
+  const uint64_t prev    = f->last_slot_count.exchange(slot_count, std::memory_order_relaxed);
+  const uint64_t prev_ns = f->last_slot_ns.exchange(now, std::memory_order_relaxed);
+  if (prev == std::numeric_limits<uint64_t>::max()) {
+    return;
+  }
+  // The extended slot count wraps after 1024 HyperSFNs.
+  const int64_t d = wrap_slot_diff(int64_t(slot_count) - int64_t(prev), slots_per_sfn_cycle(numerology) * 1024);
+  if (d > 1) {
+    add(f->slot_missed, uint32_t(d - 1));
+  } else if (d <= 0) {
+    add(f->slot_non_advancing, 1U);
+  }
+  const int64_t dt = int64_t(now - prev_ns);
+  f->slot_interval_ns.record(clamp_u32(dt));
+  const int64_t nominal = int64_t{1000000} >> std::min(numerology, 6U);
+  const int64_t jitter  = dt - nominal * std::max<int64_t>(d, 1);
+  f->slot_jitter_ns.record(clamp_u32(jitter < 0 ? -jitter : jitter));
+}
+
+void aurora::on_fapi_dl_tti_request(unsigned                                          sector,
+                                    const std::array<uint16_t, fapi_nof_dl_pdu_types>& nof_pdus) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    add(f->dl_tti_req, 1U);
+    for (unsigned i = 0; i != fapi_nof_dl_pdu_types; ++i) {
+      if (nof_pdus[i] != 0) {
+        add(f->dl_pdus[i], uint32_t(nof_pdus[i]));
+      }
+    }
+  }
+}
+
+void aurora::on_fapi_ul_tti_request(unsigned                                          sector,
+                                    const std::array<uint16_t, fapi_nof_ul_pdu_types>& nof_pdus) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    add(f->ul_tti_req, 1U);
+    for (unsigned i = 0; i != fapi_nof_ul_pdu_types; ++i) {
+      if (nof_pdus[i] != 0) {
+        add(f->ul_pdus[i], uint32_t(nof_pdus[i]));
+      }
+    }
+  }
+}
+
+void aurora::on_fapi_ul_dci_request(unsigned sector, unsigned nof_pdcch) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    add(f->ul_dci_req, 1U);
+    add(f->ul_dci_pdcch, uint32_t(nof_pdcch));
+  }
+}
+
+void aurora::on_fapi_tx_data_request(unsigned sector, unsigned nof_pdus, uint64_t nof_bytes) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    add(f->tx_data_req, 1U);
+    add(f->tx_data_pdus, uint32_t(nof_pdus));
+    add(f->tx_data_bytes, nof_bytes);
+  }
+}
+
+void aurora::on_fapi_ul_indication(unsigned    sector,
+                                   fapi_ul_ind kind,
+                                   uint32_t    slot_count,
+                                   uint32_t    nof_bytes,
+                                   bool        ok) noexcept
+{
+  fapi_sector_acc* f = fapi_sector(sector);
+  if (f == nullptr) {
+    return;
+  }
+  switch (kind) {
+    case fapi_ul_ind::rx_data:
+      add(f->rx_data_ind, 1U);
+      add(f->rx_data_bytes, uint64_t{nof_bytes});
+      if (!ok) {
+        add(f->rx_data_empty, 1U);
+      }
+      return;
+    case fapi_ul_ind::srs:
+      add(f->srs_ind, 1U);
+      return;
+    case fapi_ul_ind::crc:
+      add(f->crc_ind, 1U);
+      if (!ok) {
+        add(f->crc_ko, 1U);
+      }
+      break;
+    case fapi_ul_ind::uci_pusch:
+    case fapi_ul_ind::uci_pucch_f0f1:
+    case fapi_ul_ind::uci_pucch_f234:
+      add(f->uci_ind[unsigned(kind) - unsigned(fapi_ul_ind::uci_pusch)], 1U);
+      break;
+  }
+  // CRC/UCI lag behind the last SLOT.indication: the L1 slot advance plus its UL processing time.
+  const uint64_t last = get(f->last_slot_count);
+  if (last == std::numeric_limits<uint64_t>::max()) {
+    return;
+  }
+  const int64_t cyc = slots_per_sfn_cycle(get(f->numerology));
+  const int64_t lag = wrap_slot_diff(int64_t(last % uint64_t(cyc)) - int64_t(slot_count), cyc);
+  f->ul_lag_slots.record(clamp_u32(lag));
+}
+
+void aurora::on_fapi_rach_indication(unsigned             sector,
+                                     unsigned             nof_preambles,
+                                     std::optional<float> rssi_dbfs,
+                                     std::optional<float> snr_db) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    add(f->rach_ind, 1U);
+    add(f->prach_preambles, uint32_t(nof_preambles));
+    if (rssi_dbfs) {
+      f->prach_rssi.record(*rssi_dbfs);
+    }
+    if (snr_db) {
+      f->prach_snr.record(*snr_db);
+    }
+  }
+}
+
+void aurora::on_fapi_prach_preamble(unsigned sector, std::optional<float> pwr_dbfs, std::optional<int64_t> ta_tc) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    if (pwr_dbfs) {
+      f->prach_pwr.record(*pwr_dbfs);
+    }
+    if (ta_tc) {
+      f->prach_ta_tc.record(clamp_u32(*ta_tc));
+    }
+  }
+}
+
+void aurora::on_fapi_error_indication(unsigned sector, unsigned error_code, unsigned message_id) noexcept
+{
+  if (fapi_sector_acc* f = fapi_sector(sector)) {
+    add(f->err_ind, 1U);
+  }
+  on_fapi_error_indication(error_code, message_id);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -562,6 +872,8 @@ void aurora::on_handover_attempt(uint64_t source_gnb_du_id) noexcept
     if (du_ho_acc* d = du_ho(*s, source_gnb_du_id)) {
       add(d->attempts, 1U);
       add(d->attempts_total, 1U);
+    } else {
+      add(s->ho_du_overflow, 1U);
     }
   }
 }
@@ -611,6 +923,227 @@ void aurora::on_serving_cell_rsrq(float rsrq_db) noexcept
   add(s->rsrq_count, 1U);
 }
 
+std::chrono::milliseconds aurora::collection_interval() noexcept
+{
+  global_state* s = st();
+  return s != nullptr ? s->cfg.collection_interval : std::chrono::milliseconds{0};
+}
+
+void aurora::on_rrc_reestablishment(rrc_reest_event event) noexcept
+{
+  global_state* s = st();
+  auto          e = static_cast<unsigned>(event);
+  if (s == nullptr || e >= rrc_acc::nof_reest) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(s->rrc.mutex);
+  ++s->rrc.reest[e];
+  ++s->rrc.reest_total[e];
+}
+
+void aurora::on_rrc_connection_change(int delta_connected, int delta_inactive) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  rrc_acc&                    r = s->rrc;
+  std::lock_guard<std::mutex> lock(r.mutex);
+  r.close_segment(monotonic_ns());
+  // A release of a UE that was counted before AURORA started must not drive the count negative.
+  r.conn_cur     = std::max(0, r.conn_cur + delta_connected);
+  r.inactive_cur = std::max(0, r.inactive_cur + delta_inactive);
+  r.conn_max     = std::max(r.conn_max, uint32_t(r.conn_cur));
+  r.inactive_max = std::max(r.inactive_max, uint32_t(r.inactive_cur));
+}
+
+namespace {
+
+aurora_meas_cell_t to_meas_cell(uint16_t pci, const meas_quantities& q)
+{
+  aurora_meas_cell_t c{};
+  c.pci = pci;
+  if (q.rsrp_dbm.has_value() && std::isfinite(*q.rsrp_dbm)) {
+    c.rsrp_dbm = *q.rsrp_dbm;
+    c.valid |= AURORA_MEAS_RSRP;
+  }
+  if (q.rsrq_db.has_value() && std::isfinite(*q.rsrq_db)) {
+    c.rsrq_db = *q.rsrq_db;
+    c.valid |= AURORA_MEAS_RSRQ;
+  }
+  if (q.sinr_db.has_value() && std::isfinite(*q.sinr_db)) {
+    c.sinr_db = *q.sinr_db;
+    c.valid |= AURORA_MEAS_SINR;
+  }
+  return c;
+}
+
+} // namespace
+
+void aurora::on_ue_meas_report(unsigned               cu_cp_ue_index,
+                               uint16_t               rnti,
+                               uint16_t               serving_pci,
+                               const meas_quantities& serving,
+                               const meas_neighbour*  neighbours,
+                               size_t                 nof_neighbours) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  if (neighbours == nullptr) {
+    nof_neighbours = 0;
+  }
+  meas_acc&                   a = s->meas;
+  std::lock_guard<std::mutex> lock(a.mutex);
+  ue_meas_slot&               u = a.ues[ue_slot(cu_cp_ue_index)];
+  if (!u.valid || u.last.cu_cp_ue_index != cu_cp_ue_index) {
+    // New UE in the slot: nothing of the previous owner is kept.
+    u             = ue_meas_slot{};
+    u.valid       = true;
+  }
+  aurora_ue_meas_t& m = u.last;
+  m.valid             = 1;
+  m.cu_cp_ue_index    = cu_cp_ue_index;
+  m.rnti              = rnti;
+  m.serving_pci       = serving_pci;
+  m.serving           = to_meas_cell(serving_pci, serving);
+  m.nof_neigh         = uint16_t(std::min<size_t>(nof_neighbours, AURORA_MAX_MEAS_NEIGH));
+  std::fill(std::begin(m.neigh), std::end(m.neigh), aurora_meas_cell_t{});
+  ++u.nof_reports;
+
+  ++a.reports;
+  a.neigh_reports += uint32_t(nof_neighbours);
+  if (m.serving.valid & AURORA_MEAS_RSRP) {
+    a.serving_rsrp.record(m.serving.rsrp_dbm);
+  }
+  if (m.serving.valid & AURORA_MEAS_RSRQ) {
+    a.serving_rsrq.record(m.serving.rsrq_db);
+  }
+  if (m.serving.valid & AURORA_MEAS_SINR) {
+    a.serving_sinr.record(m.serving.sinr_db);
+  }
+
+  // Strongest neighbour over every entry of the report, not only the ones kept in neigh[].
+  std::optional<float> best;
+  for (size_t i = 0; i != nof_neighbours; ++i) {
+    aurora_meas_cell_t c = to_meas_cell(neighbours[i].pci, neighbours[i].meas);
+    if (i < AURORA_MAX_MEAS_NEIGH) {
+      m.neigh[i] = c;
+    }
+    if (c.valid & AURORA_MEAS_RSRP) {
+      best = best.has_value() ? std::max(*best, c.rsrp_dbm) : c.rsrp_dbm;
+    }
+  }
+  if (best.has_value()) {
+    a.neigh_best_rsrp.record(*best);
+    if (m.serving.valid & AURORA_MEAS_RSRP) {
+      a.ho_margin_rsrp.record(*best - m.serving.rsrp_dbm);
+    }
+  }
+}
+
+void aurora::on_cu_cp_snapshot(const cucp_ue_info*   ues,
+                               size_t                nof_ues,
+                               const cucp_cell_info* cells,
+                               size_t                nof_cells,
+                               const ngap_amf_info*  amfs,
+                               size_t                nof_amfs) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  nof_ues   = ues != nullptr ? std::min<size_t>(nof_ues, max_nof_ues) : 0;
+  nof_cells = cells != nullptr ? std::min<size_t>(nof_cells, AURORA_MAX_CUCP_CELLS) : 0;
+  nof_amfs  = amfs != nullptr ? std::min<size_t>(nof_amfs, AURORA_MAX_AMFS) : 0;
+
+  // Distinct masked IMEISVs. At most max_nof_ues entries, at the collection rate.
+  std::array<uint64_t, max_nof_ues> imeisvs;
+  size_t                            nof_imeisvs = 0;
+  for (size_t i = 0; i != nof_ues; ++i) {
+    if (ues[i].masked_imeisv.has_value()) {
+      imeisvs[nof_imeisvs++] = *ues[i].masked_imeisv;
+    }
+  }
+  std::sort(imeisvs.begin(), imeisvs.begin() + nof_imeisvs);
+  const auto distinct_imeisvs =
+      uint32_t(std::unique(imeisvs.begin(), imeisvs.begin() + nof_imeisvs) - imeisvs.begin());
+
+  {
+    cucp_acc&                   c = s->cucp;
+    std::lock_guard<std::mutex> lock(c.mutex);
+    c.nof_ues      = uint32_t(nof_ues);
+    c.imeisv_count = distinct_imeisvs;
+    for (size_t i = 0; i != nof_ues; ++i) {
+      aurora_cucp_ue_t& o = c.ues[i];
+      o                   = aurora_cucp_ue_t{};
+      o.valid             = 1;
+      o.cu_cp_ue_index    = ues[i].cu_cp_ue_index;
+      o.rnti              = ues[i].rnti;
+      o.pci               = ues[i].pci;
+      o.gnb_du_id         = ues[i].gnb_du_id;
+      o.rrc_state         = ues[i].rrc_state;
+      o.has_imeisv        = ues[i].masked_imeisv.has_value() ? 1 : 0;
+      o.masked_imeisv     = ues[i].masked_imeisv.value_or(0);
+    }
+    c.nof_cells = uint32_t(nof_cells);
+    for (size_t i = 0; i != nof_cells; ++i) {
+      aurora_cucp_cell_t& o = c.cells[i];
+      o                     = aurora_cucp_cell_t{};
+      o.valid               = 1;
+      o.gnb_du_id           = cells[i].gnb_du_id;
+      o.nci                 = cells[i].nci;
+      o.plmn                = cells[i].plmn_bcd;
+      o.pci                 = cells[i].pci;
+    }
+    c.nof_amfs = uint32_t(nof_amfs);
+    for (size_t i = 0; i != nof_amfs; ++i) {
+      amf_snapshot& o = c.amfs[i];
+      o               = amf_snapshot{};
+      o.amf_index     = amfs[i].amf_index;
+      const size_t n  = std::min(amfs[i].amf_name.size(), sizeof(o.name) - 1);
+      std::copy_n(amfs[i].amf_name.data(), n, o.name);
+      o.connected                  = amfs[i].connected;
+      o.totals.pdu_requested       = amfs[i].pdu_requested;
+      o.totals.pdu_setup           = amfs[i].pdu_setup;
+      o.totals.pdu_failed          = amfs[i].pdu_failed;
+      o.totals.cn_paging           = amfs[i].cn_paging;
+      o.totals.pdu_failed_by_cause = amfs[i].pdu_failed_by_cause;
+    }
+  }
+
+  // Free the measurement slots of the UEs that are gone.
+  std::lock_guard<std::mutex> lock(s->meas.mutex);
+  for (ue_meas_slot& u : s->meas.ues) {
+    if (!u.valid) {
+      continue;
+    }
+    bool present = false;
+    for (size_t i = 0; i != nof_ues && !present; ++i) {
+      present = ues[i].cu_cp_ue_index == u.last.cu_cp_ue_index;
+    }
+    if (!present) {
+      u = ue_meas_slot{};
+    }
+  }
+}
+
+void aurora::on_amf_connection(unsigned amf_index, bool connected) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  const unsigned slot = amf_index % AURORA_MAX_AMFS;
+  const uint32_t prev = s->cucp.amf_state[slot].exchange(connected ? 2U : 1U, std::memory_order_relaxed);
+  if (connected && prev != 2U) {
+    add(s->cucp.amf_up[slot], 1U);
+  } else if (!connected && prev == 2U) {
+    add(s->cucp.amf_down[slot], 1U);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // RLC.
 
@@ -628,6 +1161,9 @@ void aurora::rlc_bearer_created(unsigned ue_index, unsigned rb_index, rlc_mode m
   for (auto& g : rb.g) {
     set(g, 0U);
   }
+  rb.tx_sdu_lat_us.reset();
+  rb.rx_sdu_lat_us.reset();
+  rb.pull_lat_ns.reset();
   set(rb.mode, static_cast<uint32_t>(mode));
   set(rb.owner, uint32_t(ue_index));
   rb.active.store(true, std::memory_order_release);
@@ -663,6 +1199,36 @@ void aurora::rlc_set(unsigned ue_index, unsigned rb_index, rlc_gauge g, uint32_t
   }
 }
 
+void aurora::rlc_tx_sdu_latency(unsigned ue_index, unsigned rb_index, uint32_t latency_us) noexcept
+{
+  if (rlc_bearer_acc* rb = rlc_bearer(ue_index, rb_index)) {
+    rb->tx_sdu_lat_us.record(latency_us);
+  }
+}
+
+void aurora::rlc_rx_sdu_latency(unsigned ue_index, unsigned rb_index, uint32_t latency_us) noexcept
+{
+  if (rlc_bearer_acc* rb = rlc_bearer(ue_index, rb_index)) {
+    rb->rx_sdu_lat_us.record(latency_us);
+  }
+}
+
+void aurora::rlc_pull_latency(unsigned ue_index, unsigned rb_index, uint32_t latency_ns) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr || rb_index >= max_rbs_per_ue) {
+    return;
+  }
+  rlc_bearer_acc& rb = s->rlc[ue_slot(ue_index)][rb_index];
+  if (!owned_by(rb, ue_index)) {
+    return;
+  }
+  rb.pull_lat_ns.record(latency_ns);
+  unsigned bin = std::min(latency_ns / 1000U, uint32_t(AURORA_RLC_PULL_LAT_BINS - 1));
+  add(s->rlc_pull_hist[bin], 1U);
+  s->rlc_pull_ns.record(latency_ns);
+}
+
 void aurora::rlc_hook_anomaly() noexcept
 {
   if (is_active()) {
@@ -688,6 +1254,9 @@ void aurora::pdcp_bearer_created(unsigned ue_index, unsigned rb_index, rlc_mode 
   set(rb.sojourn_sum_ns, uint64_t{0});
   set(rb.latency_count, 0U);
   set(rb.sojourn_count, 0U);
+  set(rb.sojourn_max_ns, uint64_t{0});
+  rb.rx_proc_ns.reset();
+  rb.rx_sojourn_ns.reset();
   set(rb.mode, static_cast<uint32_t>(mode));
   set(rb.owner, uint32_t(ue_index));
   rb.active.store(true, std::memory_order_release);
@@ -733,6 +1302,21 @@ void aurora::pdcp_tx_sojourn(unsigned ue_index, unsigned rb_index, uint64_t sojo
   if (pdcp_bearer_acc* rb = pdcp_bearer(ue_index, rb_index)) {
     add(rb->sojourn_sum_ns, sojourn_ns);
     add(rb->sojourn_count, 1U);
+    atomic_max(rb->sojourn_max_ns, sojourn_ns);
+  }
+}
+
+void aurora::pdcp_rx_proc_latency(unsigned ue_index, unsigned rb_index, uint64_t proc_latency_ns) noexcept
+{
+  if (pdcp_bearer_acc* rb = pdcp_bearer(ue_index, rb_index)) {
+    rb->rx_proc_ns.record(proc_latency_ns);
+  }
+}
+
+void aurora::pdcp_rx_sojourn(unsigned ue_index, unsigned rb_index, uint64_t sojourn_ns) noexcept
+{
+  if (pdcp_bearer_acc* rb = pdcp_bearer(ue_index, rb_index)) {
+    rb->rx_sojourn_ns.record(sojourn_ns);
   }
 }
 

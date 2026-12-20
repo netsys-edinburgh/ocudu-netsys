@@ -2,13 +2,16 @@
 // The publisher period is set to one hour so that the tests drive publish_interval() deterministically.
 
 #include "lib/aurora/aurora_state.h"
+#include "ocudu/adt/byte_buffer.h"
 #include "ocudu/aurora/aurora.h"
 #include <gtest/gtest.h>
+#include <array>
 #include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace ocudu;
 using namespace ocudu::aurora;
@@ -30,14 +33,14 @@ protected:
     ASSERT_EQ(start(cfg), 0);
     ASSERT_TRUE(is_active());
     m = std::make_unique<aurora_metrics>();
-    detail::init_shm_content(*m, cfg);
+    aurora::detail::init_shm_content(*m, cfg);
   }
 
   void TearDown() override { stop(); }
 
   const aurora_metrics& publish()
   {
-    detail::publish_interval(*m, *detail::state.load());
+    aurora::detail::publish_interval(*m, *aurora::detail::state.load());
     return *m;
   }
 
@@ -91,12 +94,16 @@ TEST(aurora_lifecycle, hooks_are_noops_when_not_started)
   record_flow(flow::bhtx_in, 100);
   on_pdsch_grant(make_grant(0, 0x4601, 10, 10, 100));
   rlc_add(0, 4, rlc_counter::txsdu_pkts);
+  on_sched_delay(0, sched_delay::crc, std::chrono::milliseconds{1});
+  on_fapi_error_indication(4, 0x80);
+  on_mac_dl_slot(mac_slot_timing{});
+  on_mac_ul_pdu(std::chrono::nanoseconds{1});
   SUCCEED();
 }
 
 TEST_F(aurora_core_test, shm_segment_is_created_with_role)
 {
-  aurora_metrics* attached = aurora_get_metrics_by_key(static_cast<key_t>(detail::state.load()->cfg.shm_key));
+  aurora_metrics* attached = aurora_get_metrics_by_key(static_cast<key_t>(aurora::detail::state.load()->cfg.shm_key));
   ASSERT_NE(attached, nullptr);
   EXPECT_EQ(attached->ran_type, RAN_GNB);
   EXPECT_EQ(attached->collection_interval_ms, 3600U * 1000U);
@@ -139,6 +146,13 @@ TEST_F(aurora_core_test, dl_harq_counts_nack_and_dtx_and_max_consecutive)
   EXPECT_DOUBLE_EQ(r.dl_harq_loss_rate, 0.6);
   EXPECT_EQ(r.dl_harq_max_cons, 2U);
   EXPECT_FLOAT_EQ(r.mac_ue_stats[1].dl_bler, 0.6F);
+  // Extension version 9: DTX split out of the NACK count, per UE and per interval.
+  EXPECT_EQ(r.ext.ue_ext[1].rnti, 0x4601U);
+  EXPECT_EQ(r.ext.ue_ext[1].dl_harq_dtx, 1U);
+  EXPECT_EQ(r.ext.sched_ue[1].dl_harq_nack, 3U);
+  EXPECT_EQ(publish().ext.ue_ext[1].dl_harq_dtx, 0U);
+  on_ue_removed(1);
+  EXPECT_EQ(publish().ext.ue_ext[1].rnti, 0U);
 }
 
 TEST_F(aurora_core_test, ul_crc_and_sinr)
@@ -203,6 +217,287 @@ TEST_F(aurora_core_test, ul_phy_power_and_invalid_uci_per_ue_and_pooled)
   // A removed UE leaves an empty slot.
   on_ue_removed(4);
   EXPECT_EQ(publish().ext.ul_phy[4].rnti, 0U);
+}
+
+TEST_F(aurora_core_test, sched_latency_histogram_max_and_failed_allocs)
+{
+  on_scheduler_slot(1, std::chrono::microseconds{10}, 50, true, false);
+  on_scheduler_slot(1, std::chrono::microseconds{60}, 50, true, false);
+  on_scheduler_slot(1, std::chrono::microseconds{900}, 50, false, true);
+  sched_failed_allocs f;
+  f.uci = 1;
+  on_sched_failed_allocs(f);
+  f.uci          = 2;
+  f.dl_pdcch     = 4;
+  f.fallback_uci = 1;
+  on_sched_failed_allocs(f);
+  on_ue_reconfigured(1);
+  on_ue_reconfigured(2);
+
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.sched_loop_max_us, 900U);
+  EXPECT_EQ(r.ext.sched_latency_hist[0], 1U);
+  EXPECT_EQ(r.ext.sched_latency_hist[1], 1U);
+  EXPECT_EQ(r.ext.sched_latency_hist[9], 1U);
+  EXPECT_EQ(r.ext.sched_failed.uci, 3U);
+  EXPECT_EQ(r.ext.sched_failed.dl_pdcch, 4U);
+  EXPECT_EQ(r.ext.sched_failed.fallback_uci, 1U);
+  EXPECT_EQ(r.ext.sched_failed.ul_pdcch, 0U);
+  EXPECT_EQ(r.ext.sched_ue_reconf, 2U);
+
+  // Interval values.
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.sched_latency_hist[9], 0U);
+  EXPECT_EQ(r2.ext.sched_failed.uci, 0U);
+  EXPECT_EQ(r2.ext.sched_ue_reconf, 0U);
+}
+
+TEST_F(aurora_core_test, fapi_error_indications_by_code_and_message)
+{
+  on_fapi_error_indication(0x4, 0x80); // msg_slot_err on DL_TTI.request.
+  on_fapi_error_indication(0x4, 0x80);
+  on_fapi_error_indication(0x8, 0x84); // msg_tx_err on TX_Data.request.
+  on_fapi_error_indication(0x40, 0x99); // Unknown code and message.
+
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.ext.sched_err_ind.total, 4U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_code[4], 2U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_code[8], 1U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_code[AURORA_FAPI_ERR_CODE_OTHER], 1U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_msg[AURORA_FAPI_ERR_MSG_DL_TTI], 2U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_msg[AURORA_FAPI_ERR_MSG_TX_DATA], 1U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_msg[AURORA_FAPI_ERR_MSG_OTHER], 1U);
+  EXPECT_EQ(publish().ext.sched_err_ind.total, 0U);
+}
+
+TEST_F(aurora_core_test, l1_fapi_slot_indication_gaps_and_timing)
+{
+  // Slots 10, 11, 13, 13: one missed slot (12), one repeated SLOT.indication.
+  for (uint32_t slot : {10U, 11U, 13U, 13U}) {
+    on_fapi_slot_indication(0, slot, 1);
+  }
+  const aurora_metrics&          r = publish();
+  const aurora_l1_fapi_sector_t& s = r.ext.l1_fapi[0];
+  EXPECT_EQ(r.ext.version, uint32_t(AURORA_EXT_VERSION));
+  EXPECT_EQ(r.ext.l1_fapi_nof_sectors, 1U);
+  EXPECT_EQ(s.valid, 1U);
+  EXPECT_EQ(s.numerology, 1U);
+  EXPECT_EQ(s.slot_ind, 4U);
+  EXPECT_EQ(s.slot_missed, 1U);
+  EXPECT_EQ(s.slot_non_advancing, 1U);
+  EXPECT_LE(s.slot_interval_min_ns, s.slot_interval_max_ns);
+  EXPECT_GT(s.slot_jitter_avg_ns, 0.0F);
+
+  // The extended slot count wraps after 1024 HyperSFNs (numerology 1: 20480 x 1024 slots).
+  on_fapi_slot_indication(3, 20480U * 1024U - 1U, 1);
+  on_fapi_slot_indication(3, 0, 1);
+  const aurora_l1_fapi_sector_t& w = publish().ext.l1_fapi[3];
+  EXPECT_EQ(w.slot_ind, 2U);
+  EXPECT_EQ(w.slot_non_advancing, 0U);
+  EXPECT_EQ(w.slot_missed, 0U);
+}
+
+TEST_F(aurora_core_test, l1_fapi_error_indications_per_sector_and_pooled)
+{
+  on_fapi_error_indication(2, 3, 0x80);
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.ext.l1_fapi_nof_sectors, 3U);
+  EXPECT_EQ(r.ext.l1_fapi[0].valid, 0U);
+  EXPECT_EQ(r.ext.l1_fapi[2].err_ind, 1U);
+  EXPECT_EQ(r.ext.sched_err_ind.total, 1U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_code[3], 1U);
+  EXPECT_EQ(r.ext.sched_err_ind.by_msg[AURORA_FAPI_ERR_MSG_DL_TTI], 1U);
+}
+
+TEST_F(aurora_core_test, l1_fapi_requests_and_ul_indications)
+{
+  on_fapi_dl_tti_request(1, {2, 3, 1, 1, 0});
+  on_fapi_dl_tti_request(1, {1, 1, 0, 0, 0});
+  on_fapi_ul_tti_request(1, {1, 4, 6, 0});
+  on_fapi_ul_dci_request(1, 2);
+  on_fapi_tx_data_request(1, 3, 4500);
+  on_fapi_slot_indication(1, 12, 0);
+  on_fapi_ul_indication(1, fapi_ul_ind::rx_data, 8, 1500, true);
+  on_fapi_ul_indication(1, fapi_ul_ind::rx_data, 8, 0, false);
+  on_fapi_ul_indication(1, fapi_ul_ind::crc, 8, 0, true);
+  on_fapi_ul_indication(1, fapi_ul_ind::crc, 9, 0, false);
+  on_fapi_ul_indication(1, fapi_ul_ind::uci_pucch_f0f1, 10);
+  on_fapi_ul_indication(1, fapi_ul_ind::uci_pusch, 8);
+  on_fapi_ul_indication(1, fapi_ul_ind::srs, 8);
+
+  const aurora_l1_fapi_sector_t& s = publish().ext.l1_fapi[1];
+  EXPECT_EQ(s.dl_tti_req, 2U);
+  EXPECT_EQ(s.dl_pdus[AURORA_L1_FAPI_DL_PDCCH], 3U);
+  EXPECT_EQ(s.dl_pdus[AURORA_L1_FAPI_DL_PDSCH], 4U);
+  EXPECT_EQ(s.dl_pdus[AURORA_L1_FAPI_DL_SSB], 1U);
+  EXPECT_EQ(s.ul_tti_req, 1U);
+  EXPECT_EQ(s.ul_pdus[AURORA_L1_FAPI_UL_PUCCH], 6U);
+  EXPECT_EQ(s.ul_dci_req, 1U);
+  EXPECT_EQ(s.ul_dci_pdcch, 2U);
+  EXPECT_EQ(s.tx_data_req, 1U);
+  EXPECT_EQ(s.tx_data_pdus, 3U);
+  EXPECT_EQ(s.tx_data_bytes, 4500U);
+  EXPECT_EQ(s.rx_data_ind, 2U);
+  EXPECT_EQ(s.rx_data_empty, 1U);
+  EXPECT_EQ(s.rx_data_bytes, 1500U);
+  EXPECT_EQ(s.crc_ind, 2U);
+  EXPECT_EQ(s.crc_ko, 1U);
+  EXPECT_EQ(s.uci_ind[AURORA_L1_FAPI_UCI_PUSCH], 1U);
+  EXPECT_EQ(s.uci_ind[AURORA_L1_FAPI_UCI_PUCCH_F0F1], 1U);
+  EXPECT_EQ(s.srs_ind, 1U);
+  // Lag of CRC/UCI behind SLOT.indication 12: {4, 3, 2, 4}.
+  EXPECT_EQ(s.ul_lag_nof, 4U);
+  EXPECT_FLOAT_EQ(s.ul_lag_avg_slots, 3.25F);
+  EXPECT_EQ(s.ul_lag_max_slots, 4U);
+
+  // Lag across the SFN wrap: SLOT.indication at slot 1 (numerology 0), CRC for slot 10238.
+  on_fapi_slot_indication(1, 10240U + 1U, 0);
+  on_fapi_ul_indication(1, fapi_ul_ind::crc, 10238);
+  const aurora_l1_fapi_sector_t& w = publish().ext.l1_fapi[1];
+  EXPECT_EQ(w.ul_lag_nof, 1U);
+  EXPECT_EQ(w.ul_lag_max_slots, 3U);
+}
+
+TEST_F(aurora_core_test, l1_fapi_rach_preambles_and_out_of_range_sector)
+{
+  on_fapi_rach_indication(0, 2, -40.0F, 12.0F);
+  on_fapi_prach_preamble(0, -30.0F, int64_t{1000});
+  on_fapi_prach_preamble(0, -20.0F, int64_t{3000});
+  on_fapi_prach_preamble(0, std::nullopt, std::nullopt);
+  // Sector 7 is beyond AURORA_MAX_RC_CELLS: dropped.
+  on_fapi_rach_indication(7, 5, std::nullopt, std::nullopt);
+  on_fapi_slot_indication(7, 1, 1);
+
+  const aurora_metrics&          r = publish();
+  const aurora_l1_fapi_sector_t& s = r.ext.l1_fapi[0];
+  EXPECT_EQ(r.ext.l1_fapi_nof_sectors, 1U);
+  EXPECT_EQ(s.rach_ind, 1U);
+  EXPECT_EQ(s.prach_preambles, 2U);
+  EXPECT_EQ(s.prach_pwr.nof, 2U);
+  EXPECT_FLOAT_EQ(s.prach_pwr.min, -30.0F);
+  EXPECT_FLOAT_EQ(s.prach_pwr.max, -20.0F);
+  EXPECT_FLOAT_EQ(s.prach_pwr.avg, -25.0F);
+  EXPECT_FLOAT_EQ(s.prach_rssi.avg, -40.0F);
+  EXPECT_FLOAT_EQ(s.prach_snr.avg, 12.0F);
+  EXPECT_FLOAT_EQ(s.prach_ta_avg_tc, 2000.0F);
+  EXPECT_EQ(s.prach_ta_max_tc, 3000U);
+
+  // Interval values: the next publication is all zeros, but the sector stays valid.
+  const aurora_l1_fapi_sector_t& z = publish().ext.l1_fapi[0];
+  EXPECT_EQ(z.valid, 1U);
+  EXPECT_EQ(z.rach_ind, 0U);
+  EXPECT_EQ(z.prach_preambles, 0U);
+  EXPECT_EQ(z.prach_pwr.nof, 0U);
+  EXPECT_FLOAT_EQ(z.prach_pwr.max, 0.0F);
+  EXPECT_EQ(z.prach_ta_max_tc, 0U);
+  EXPECT_EQ(z.slot_ind, 0U);
+}
+
+TEST_F(aurora_core_test, sched_delays_per_ue_and_pooled)
+{
+  on_ue_created(1, 0x4601);
+  on_ue_created(4, 0x4604);
+  on_sched_delay(1, sched_delay::ul_ce, std::chrono::milliseconds{1});
+  on_sched_delay(1, sched_delay::ul_ce, std::chrono::milliseconds{3});
+  on_sched_delay(4, sched_delay::ul_ce, std::chrono::milliseconds{8});
+  on_sched_delay(4, sched_delay::srb1_flush, std::chrono::microseconds{500});
+  on_sched_delay(9, sched_delay::crc, std::chrono::milliseconds{5}); // Unknown UE: dropped.
+
+  const aurora_metrics&          r  = publish();
+  const aurora_sched_ue_stats_t& u1 = r.ext.sched_ue[1];
+  EXPECT_EQ(u1.rnti, 0x4601U);
+  EXPECT_EQ(u1.delay[AURORA_SCHED_DELAY_UL_CE].nof, 2U);
+  EXPECT_FLOAT_EQ(u1.delay[AURORA_SCHED_DELAY_UL_CE].avg_ms, 2.0F);
+  EXPECT_FLOAT_EQ(u1.delay[AURORA_SCHED_DELAY_UL_CE].max_ms, 3.0F);
+  EXPECT_EQ(u1.delay[AURORA_SCHED_DELAY_CRC].nof, 0U);
+  EXPECT_FLOAT_EQ(r.ext.sched_ue[4].delay[AURORA_SCHED_DELAY_SRB1_FLUSH].max_ms, 0.5F);
+
+  // Pooled over every sample: {1, 3, 8} ms.
+  EXPECT_EQ(r.ext.sched_delay[AURORA_SCHED_DELAY_UL_CE].nof, 3U);
+  EXPECT_FLOAT_EQ(r.ext.sched_delay[AURORA_SCHED_DELAY_UL_CE].avg_ms, 4.0F);
+  EXPECT_FLOAT_EQ(r.ext.sched_delay[AURORA_SCHED_DELAY_UL_CE].max_ms, 8.0F);
+  EXPECT_EQ(r.ext.sched_delay[AURORA_SCHED_DELAY_CRC].nof, 0U);
+
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.sched_ue[1].delay[AURORA_SCHED_DELAY_UL_CE].nof, 0U);
+  EXPECT_EQ(r2.ext.sched_ue[1].delay[AURORA_SCHED_DELAY_UL_CE].max_ms, 0.0F);
+  EXPECT_EQ(r2.ext.sched_delay[AURORA_SCHED_DELAY_UL_CE].nof, 0U);
+
+  on_ue_removed(4);
+  EXPECT_EQ(publish().ext.sched_ue[4].rnti, 0U);
+}
+
+TEST_F(aurora_core_test, sched_ue_harq_crc_counts_ta_and_dl_bo)
+{
+  on_ue_created(2, 0x4602);
+  for (int i = 0; i != 3; ++i) {
+    on_dl_harq_feedback(2, 0x4602, 0, harq_ack_status::ack);
+  }
+  on_dl_harq_feedback(2, 0x4602, 1, harq_ack_status::nack);
+  on_ul_crc(2, 0x4602, true, std::nullopt);
+  on_ul_crc(2, 0x4602, false, std::nullopt);
+  on_ta_update(2, 123);
+  on_srs_ta_update(2, -7);
+  on_pucch_ta_update(2, 45);
+  on_dl_buffer_state(2, 4, 100);
+  on_dl_buffer_state(2, 1, 50);
+
+  const aurora_metrics&          r = publish();
+  const aurora_sched_ue_stats_t& u = r.ext.sched_ue[2];
+  EXPECT_EQ(u.dl_harq_ack, 3U);
+  EXPECT_EQ(u.dl_harq_nack, 1U);
+  EXPECT_FLOAT_EQ(r.mac_ue_stats[2].dl_bler, 0.25F);
+  EXPECT_EQ(u.ul_crc_ok, 1U);
+  EXPECT_EQ(u.ul_crc_nok, 1U);
+  EXPECT_EQ(u.ta_tc, 123);
+  EXPECT_EQ(u.srs_ta_tc, -7);
+  EXPECT_EQ(u.pucch_ta_tc, 45);
+  EXPECT_EQ(u.dl_bo_bytes, 150U);
+  EXPECT_EQ(u.dl_bo_srb_bytes, 50U);
+  EXPECT_EQ(publish().ext.sched_ue[2].dl_harq_ack, 0U);
+}
+
+TEST_F(aurora_core_test, du_high_slot_timing_cpu_and_ul_pdus)
+{
+  mac_slot_timing t;
+  t.slot_duration = std::chrono::microseconds{500};
+  t.wall          = std::chrono::microseconds{100};
+  t.sched         = std::chrono::microseconds{40};
+  t.dl_tti        = std::chrono::microseconds{5};
+  t.vol_ctxsw     = 1;
+  on_mac_dl_slot(t);
+  t.wall         = std::chrono::microseconds{400};
+  t.dl_tti       = std::nullopt;
+  t.slot_ind_gap = std::chrono::microseconds{500};
+  t.invol_ctxsw  = 2;
+  on_mac_dl_slot(t);
+  on_mac_ul_pdu(std::chrono::microseconds{3});
+  on_mac_ul_pdu(std::chrono::microseconds{9});
+  on_mac_ul_pdu(std::chrono::microseconds{6});
+
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.ext.duh_slots, 2U);
+  EXPECT_EQ(r.ext.duh_wall.nof, 2U);
+  EXPECT_FLOAT_EQ(r.ext.duh_wall.avg_us, 250.0F);
+  EXPECT_FLOAT_EQ(r.ext.duh_wall.min_us, 100.0F);
+  EXPECT_FLOAT_EQ(r.ext.duh_wall.max_us, 400.0F);
+  // 500 us of wall-clock time over two 500 us slots.
+  EXPECT_FLOAT_EQ(r.ext.duh_cpu_pct, 50.0F);
+  EXPECT_EQ(r.ext.duh_dl_tti.nof, 1U);
+  EXPECT_FLOAT_EQ(r.ext.duh_dl_tti.avg_us, 5.0F);
+  EXPECT_EQ(r.ext.duh_slot_ind_gap.nof, 1U);
+  EXPECT_EQ(r.ext.duh_tx_data.nof, 0U);
+  EXPECT_EQ(r.ext.duh_vol_ctxsw, 2U);
+  EXPECT_EQ(r.ext.duh_invol_ctxsw, 2U);
+  EXPECT_EQ(r.ext.duh_ul_pdus, 3U);
+  EXPECT_FLOAT_EQ(r.ext.duh_ul_decode.max_us, 9.0F);
+  EXPECT_FLOAT_EQ(r.ext.duh_ul_decode.min_us, 3.0F);
+  EXPECT_FLOAT_EQ(r.ext.duh_ul_decode.avg_us, 6.0F);
+
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.duh_slots, 0U);
+  EXPECT_EQ(r2.ext.duh_cpu_pct, 0.0F);
+  EXPECT_EQ(r2.ext.duh_ul_pdus, 0U);
 }
 
 TEST_F(aurora_core_test, fapi_dl_ul_aggregates_histograms_and_per_ue_snapshot)
@@ -471,11 +766,164 @@ TEST_F(aurora_core_test, pdcp_counters_latency_and_kpm_bitrate)
   EXPECT_EQ(p.rxpdu_oo_pkts, 2U);
   EXPECT_EQ(p.tx_proc_latency_us, 4U);
   EXPECT_EQ(p.txsdu_wt_us, 2U);
-  EXPECT_EQ(r.kpm_metrics[8].value, 1000U);
-  EXPECT_EQ(r.kpm_metrics[9].value, 400U);
+  // kbit/s over the one-hour test interval.
+  EXPECT_EQ(r.kpm_metrics[8].value_type, 1U);
+  EXPECT_DOUBLE_EQ(r.kpm_metrics[8].value_real, 1000 * 8.0 / 3.6e6);
+  EXPECT_DOUBLE_EQ(r.kpm_metrics[9].value_real, 400 * 8.0 / 3.6e6);
 
   pdcp_bearer_removed(7, drb_rb_index(2));
   EXPECT_EQ(publish().pdcp_rb_stats[7][5].rnti, 0U);
+}
+
+TEST_F(aurora_core_test, rlc_drop_discard_failure_and_malformed_are_split)
+{
+  on_ue_created(2, 0x4602);
+  const unsigned rb = drb_rb_index(1);
+  rlc_bearer_created(2, rb, rlc_mode::am);
+  // Queue-full drops and PDCP discards both count in the OAI txpdu_dd_pkts, and on their own.
+  rlc_add(2, rb, rlc_counter::txpdu_dd_pkts, 2);
+  rlc_add(2, rb, rlc_counter::tx_sdu_dropped, 2);
+  rlc_add(2, rb, rlc_counter::txpdu_dd_pkts, 5);
+  rlc_add(2, rb, rlc_counter::tx_sdu_discarded, 5);
+  rlc_add(2, rb, rlc_counter::tx_sdu_discard_failures, 1);
+  rlc_add(2, rb, rlc_counter::rxpdu_dd_pkts, 4);
+  rlc_add(2, rb, rlc_counter::rxpdu_malformed_pkts, 3);
+  const aurora_metrics& r = publish();
+  EXPECT_GE(r.ext.version, 5U);
+  EXPECT_EQ(r.rlc_rb_stats[2][rb].txpdu_dd_pkts, 7U);
+  EXPECT_EQ(r.rlc_rb_stats[2][rb].rxpdu_dd_pkts, 4U);
+  const aurora_rlc_rb_ext_t& x = r.ext.rlc_rb_ext[2][rb];
+  EXPECT_EQ(x.rnti, 0x4602U);
+  EXPECT_EQ(x.tx_sdu_dropped, 2U);
+  EXPECT_EQ(x.tx_sdu_discarded, 5U);
+  EXPECT_EQ(x.tx_sdu_discard_failures, 1U);
+  EXPECT_EQ(x.rx_pdu_malformed, 3U);
+  EXPECT_EQ(r.ext.rlc_rb_ext[2][rb + 1].rnti, 0U) << "inactive bearer slots are zeroed";
+
+  EXPECT_EQ(publish().ext.rlc_rb_ext[2][rb].tx_sdu_dropped, 0U);
+}
+
+TEST_F(aurora_core_test, rlc_sdu_and_pull_latency_per_bearer_and_cell_histogram)
+{
+  on_ue_created(3, 0x4603);
+  const unsigned rb = drb_rb_index(2);
+  rlc_bearer_created(3, rb, rlc_mode::um);
+  rlc_tx_sdu_latency(3, rb, 100);
+  rlc_tx_sdu_latency(3, rb, 200);
+  rlc_tx_sdu_latency(3, rb, 600);
+  rlc_rx_sdu_latency(3, rb, 40);
+  rlc_pull_latency(3, rb, 500);
+  rlc_pull_latency(3, rb, 1500);
+  rlc_pull_latency(3, rb, 9000);
+  // Unknown bearers are ignored.
+  rlc_pull_latency(3, rb + 1, 9000);
+  const aurora_metrics& r = publish();
+  const aurora_rlc_rb_ext_t& x = r.ext.rlc_rb_ext[3][rb];
+  EXPECT_EQ(x.tx_sdu_lat_nof, 3U);
+  EXPECT_EQ(x.tx_sdu_lat_avg_us, 300U);
+  EXPECT_EQ(x.tx_sdu_lat_max_us, 600U);
+  EXPECT_EQ(x.rx_sdu_lat_nof, 1U);
+  EXPECT_EQ(x.rx_sdu_lat_avg_us, 40U);
+  EXPECT_EQ(x.rx_sdu_lat_max_us, 40U);
+  EXPECT_EQ(x.tx_pull_lat_nof, 3U);
+  EXPECT_EQ(x.tx_pull_lat_avg_ns, 3666U);
+  EXPECT_EQ(x.tx_pull_lat_max_ns, 9000U);
+  EXPECT_EQ(r.ext.rlc_pull_lat_hist[0], 1U);
+  EXPECT_EQ(r.ext.rlc_pull_lat_hist[1], 1U);
+  EXPECT_EQ(r.ext.rlc_pull_lat_hist[7], 1U);
+  EXPECT_EQ(r.ext.rlc_pull_lat_nof, 3U);
+  EXPECT_EQ(r.ext.rlc_pull_lat_avg_ns, 3666U);
+  EXPECT_EQ(r.ext.rlc_pull_lat_max_ns, 9000U);
+
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.rlc_rb_ext[3][rb].tx_sdu_lat_nof, 0U);
+  EXPECT_EQ(r2.ext.rlc_rb_ext[3][rb].tx_sdu_lat_max_us, 0U);
+  EXPECT_EQ(r2.ext.rlc_rb_ext[3][rb].tx_pull_lat_nof, 0U);
+  EXPECT_EQ(r2.ext.rlc_pull_lat_hist[7], 0U);
+  EXPECT_EQ(r2.ext.rlc_pull_lat_max_ns, 0U);
+
+  // A new bearer in the slot starts from zero.
+  rlc_tx_sdu_latency(3, rb, 900);
+  rlc_bearer_created(3, rb, rlc_mode::am);
+  EXPECT_EQ(publish().ext.rlc_rb_ext[3][rb].tx_sdu_lat_nof, 0U);
+}
+
+TEST_F(aurora_core_test, pdcp_cpu_rx_latency_and_bitrate_on_cu_up)
+{
+  stop();
+  config cfg;
+  cfg.enabled                = true;
+  cfg.type                   = ran_type::cu_up;
+  cfg.collection_interval    = std::chrono::milliseconds{3600 * 1000};
+  cfg.shm_key                = 0x7c000000U | (static_cast<uint32_t>(::getpid()) & 0xffffffU);
+  cfg.thread_metrics_enabled = false;
+  cfg.anomaly_enabled        = false;
+  ASSERT_EQ(start(cfg), 0);
+  aurora::detail::init_shm_content(*m, cfg);
+  // The publisher thread waits one hour; the CPU share and bitrates use the configured interval.
+  aurora::detail::state.load()->cfg.collection_interval = std::chrono::milliseconds{100};
+
+  const unsigned drb = drb_rb_index(1);
+  const unsigned srb = srb_rb_index(1);
+  pdcp_bearer_created(0, drb, rlc_mode::am);
+  pdcp_bearer_created(0, srb, rlc_mode::am);
+  pdcp_add(0, drb, pdcp_counter::txsdu_bytes, 12500);
+  pdcp_add(0, drb, pdcp_counter::rxsdu_bytes, 2500);
+  pdcp_add(0, srb, pdcp_counter::txsdu_bytes, 1000);
+  pdcp_add(0, drb, pdcp_counter::rx_integrity_failed, 2);
+  for (unsigned i = 0; i != 10; ++i) {
+    pdcp_tx_proc_latency(0, drb, 1000000);
+  }
+  pdcp_rx_proc_latency(0, drb, 2000000);
+  pdcp_rx_proc_latency(0, srb, 3000000);
+  pdcp_tx_sojourn(0, drb, 4000);
+  pdcp_tx_sojourn(0, drb, 8000);
+  pdcp_rx_sojourn(0, drb, 1000);
+  pdcp_rx_sojourn(0, drb, 3000);
+
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.ran_type, RAN_CU_UP);
+  // DRB bytes only, in kbit/s: 12500 B in 100 ms = 1000 kbit/s.
+  EXPECT_EQ(r.kpm_metrics[8].value_type, 1U);
+  EXPECT_DOUBLE_EQ(r.kpm_metrics[8].value_real, 1000.0);
+  EXPECT_DOUBLE_EQ(r.kpm_metrics[9].value_real, 200.0);
+
+  const aurora_pdcp_rb_ext_t& x = r.ext.pdcp_rb_ext[0][drb];
+  EXPECT_EQ(x.rnti, 1U);
+  EXPECT_FLOAT_EQ(x.tx_cpu_pct, 10.0F);
+  EXPECT_FLOAT_EQ(x.rx_cpu_pct, 2.0F);
+  EXPECT_EQ(x.tx_proc_nof, 10U);
+  EXPECT_FLOAT_EQ(x.tx_proc_avg_ns, 1.0e6F);
+  EXPECT_EQ(x.rx_proc_nof, 1U);
+  EXPECT_FLOAT_EQ(x.rx_proc_avg_ns, 2.0e6F);
+  EXPECT_EQ(x.tx_sdu_lat_nof, 2U);
+  EXPECT_FLOAT_EQ(x.tx_sdu_lat_avg_us, 6.0F);
+  EXPECT_EQ(x.tx_sdu_lat_max_us, 8U);
+  EXPECT_EQ(x.rx_sdu_lat_nof, 2U);
+  EXPECT_FLOAT_EQ(x.rx_sdu_lat_avg_us, 2.0F);
+  EXPECT_EQ(x.rx_sdu_lat_max_us, 3U);
+  EXPECT_EQ(x.rx_integrity_failed, 2U);
+  EXPECT_FLOAT_EQ(r.ext.pdcp_rb_ext[0][srb].rx_cpu_pct, 3.0F);
+
+  // Cell: CPU summed over the bearers, latencies pooled over every SDU.
+  EXPECT_FLOAT_EQ(r.ext.pdcp_tx_cpu_pct, 10.0F);
+  EXPECT_FLOAT_EQ(r.ext.pdcp_rx_cpu_pct, 5.0F);
+  EXPECT_FLOAT_EQ(r.ext.pdcp_cpu_pct, 15.0F);
+  EXPECT_EQ(r.ext.pdcp_dl_lat_nof, 2U);
+  EXPECT_FLOAT_EQ(r.ext.pdcp_dl_lat_avg_us, 6.0F);
+  EXPECT_EQ(r.ext.pdcp_dl_lat_max_us, 8U);
+  EXPECT_EQ(r.ext.pdcp_ul_lat_nof, 2U);
+  EXPECT_FLOAT_EQ(r.ext.pdcp_ul_lat_avg_us, 2.0F);
+  EXPECT_EQ(r.ext.pdcp_ul_lat_max_us, 3U);
+
+  const aurora_metrics& r2 = publish();
+  EXPECT_FLOAT_EQ(r2.ext.pdcp_cpu_pct, 0.0F);
+  EXPECT_EQ(r2.ext.pdcp_rb_ext[0][drb].tx_sdu_lat_max_us, 0U);
+  EXPECT_EQ(r2.ext.pdcp_rb_ext[0][drb].rx_integrity_failed, 0U);
+  EXPECT_EQ(r2.ext.pdcp_rb_ext[0][drb].rnti, 1U);
+
+  pdcp_bearer_removed(0, drb);
+  EXPECT_EQ(publish().ext.pdcp_rb_ext[0][drb].rnti, 0U);
 }
 
 TEST_F(aurora_core_test, gtp_tunnel_counters_loss_and_unknown_teid)
@@ -541,6 +989,252 @@ TEST_F(aurora_core_test, handover_counters_per_du_and_totals)
   EXPECT_EQ(r2.ext.ho_du[0].exec_attempts_total, 2U);
   EXPECT_EQ(r2.ext.ho_prep_attempts, 0U);
   EXPECT_EQ(r2.rc_metrics[0].handover_attempts, 3U);
+  EXPECT_EQ(r2.ext.ho_du_overflow, 0U);
+}
+
+TEST_F(aurora_core_test, handover_attempts_of_dus_beyond_the_table_are_counted_as_overflow)
+{
+  for (uint64_t du = 0; du != AURORA_MAX_HO_DUS + 1; ++du) {
+    on_handover_attempt(100 + du);
+  }
+  on_handover_attempt(100 + AURORA_MAX_HO_DUS);
+  on_handover_success(100 + AURORA_MAX_HO_DUS);
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.ext.version, uint32_t(AURORA_EXT_VERSION));
+  EXPECT_EQ(r.ext.ho_du_count, uint32_t(AURORA_MAX_HO_DUS));
+  EXPECT_EQ(r.ext.ho_du_overflow, 2U);
+  // Cumulative.
+  EXPECT_EQ(publish().ext.ho_du_overflow, 2U);
+}
+
+TEST_F(aurora_core_test, rrc_reestablishments_and_connection_counts)
+{
+  on_rrc_reestablishment(rrc_reest_event::attempt);
+  on_rrc_reestablishment(rrc_reest_event::attempt);
+  on_rrc_reestablishment(rrc_reest_event::success_with_ue_ctx);
+  on_rrc_reestablishment(rrc_reest_event::success_without_ue_ctx);
+  for (int i = 0; i != 3; ++i) {
+    on_rrc_connection_change(+1, 0);
+  }
+  on_rrc_connection_change(-1, +1);
+  // A release that was never counted does not make the count negative.
+  on_rrc_connection_change(0, -1);
+  on_rrc_connection_change(0, -1);
+  on_rrc_connection_change(0, +1);
+
+  const aurora_rrc_stats_t r = publish().ext.rrc;
+  EXPECT_EQ(r.reest_attempts, 2U);
+  EXPECT_EQ(r.reest_success_with_ue_ctx, 1U);
+  EXPECT_EQ(r.reest_success_without_ue_ctx, 1U);
+  EXPECT_EQ(r.reest_attempts_total, 2U);
+  EXPECT_EQ(r.conn_cur, 2U);
+  EXPECT_EQ(r.conn_max, 3U);
+  EXPECT_EQ(r.inactive_cur, 1U);
+  EXPECT_EQ(r.inactive_max, 1U);
+  EXPECT_GE(r.conn_mean, 0.0F);
+  EXPECT_LE(r.conn_mean, 3.0F);
+  EXPECT_LE(r.inactive_mean, 1.0F);
+
+  // Next interval without changes: counters reset, totals kept, the means are the constant counts.
+  const aurora_rrc_stats_t r2 = publish().ext.rrc;
+  EXPECT_EQ(r2.reest_attempts, 0U);
+  EXPECT_EQ(r2.reest_success_with_ue_ctx, 0U);
+  EXPECT_EQ(r2.reest_attempts_total, 2U);
+  EXPECT_EQ(r2.reest_success_without_ue_ctx_total, 1U);
+  EXPECT_EQ(r2.conn_cur, 2U);
+  EXPECT_EQ(r2.conn_max, 2U);
+  EXPECT_FLOAT_EQ(r2.conn_mean, 2.0F);
+  EXPECT_FLOAT_EQ(r2.inactive_mean, 1.0F);
+}
+
+TEST_F(aurora_core_test, rrc_connection_mean_is_time_weighted)
+{
+  on_rrc_connection_change(+1, 0);
+  publish();
+  // One UE for the first half of the interval, three for the second half.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  on_rrc_connection_change(+2, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const aurora_rrc_stats_t r = publish().ext.rrc;
+  EXPECT_EQ(r.conn_max, 3U);
+  EXPECT_GT(r.conn_mean, 1.5F);
+  EXPECT_LT(r.conn_mean, 2.5F);
+}
+
+TEST_F(aurora_core_test, ue_measurement_reports_last_values_and_pooled_serving_cell)
+{
+  const std::array<meas_neighbour, 2> neigh1 = {meas_neighbour{2, {-90.0F, -12.0F, std::nullopt}},
+                                                meas_neighbour{3, {-84.0F, std::nullopt, 5.0F}}};
+  on_ue_meas_report(7, 0x4601, 1, meas_quantities{-80.0F, -10.0F, 20.0F}, neigh1.data(), neigh1.size());
+  const std::array<meas_neighbour, 2> neigh2 = {meas_neighbour{2, {-70.0F, std::nullopt, std::nullopt}},
+                                                meas_neighbour{3, {std::nullopt, std::nullopt, 1.0F}}};
+  on_ue_meas_report(7, 0x4601, 1, meas_quantities{-76.0F, std::nullopt, 10.0F}, neigh2.data(), neigh2.size());
+
+  const aurora_metrics_ext& x = publish().ext;
+  const aurora_ue_meas_t&   u = x.ue_meas[7];
+  EXPECT_EQ(u.valid, 1U);
+  EXPECT_EQ(u.cu_cp_ue_index, 7U);
+  EXPECT_EQ(u.rnti, 0x4601U);
+  EXPECT_EQ(u.serving_pci, 1U);
+  EXPECT_EQ(u.nof_reports, 2U);
+  // Last report.
+  EXPECT_FLOAT_EQ(u.serving.rsrp_dbm, -76.0F);
+  EXPECT_EQ(u.serving.valid, AURORA_MEAS_RSRP | AURORA_MEAS_SINR);
+  ASSERT_EQ(u.nof_neigh, 2U);
+  EXPECT_EQ(u.neigh[0].pci, 2U);
+  EXPECT_FLOAT_EQ(u.neigh[0].rsrp_dbm, -70.0F);
+  EXPECT_EQ(u.neigh[0].valid, AURORA_MEAS_RSRP);
+  EXPECT_EQ(u.neigh[1].valid, AURORA_MEAS_SINR);
+  // Pooled over both reports.
+  EXPECT_EQ(x.meas_reports, 2U);
+  EXPECT_EQ(x.meas_neigh_reports, 4U);
+  EXPECT_EQ(x.meas_serving_rsrp.nof, 2U);
+  EXPECT_FLOAT_EQ(x.meas_serving_rsrp.avg, -78.0F);
+  EXPECT_FLOAT_EQ(x.meas_serving_rsrp.min, -80.0F);
+  EXPECT_FLOAT_EQ(x.meas_serving_rsrp.max, -76.0F);
+  EXPECT_EQ(x.meas_serving_rsrq.nof, 1U);
+  EXPECT_FLOAT_EQ(x.meas_serving_sinr.avg, 15.0F);
+  // Strongest neighbour: -84 then -70; margin to the serving cell: -4 then +6.
+  EXPECT_EQ(x.meas_neigh_best_nof, 2U);
+  EXPECT_FLOAT_EQ(x.meas_neigh_best_rsrp_avg, -77.0F);
+  EXPECT_EQ(x.meas_ho_margin_nof, 2U);
+  EXPECT_FLOAT_EQ(x.meas_ho_margin_rsrp_avg, 1.0F);
+
+  // Next interval: last values kept, interval counters reset.
+  const aurora_metrics_ext& x2 = publish().ext;
+  EXPECT_EQ(x2.ue_meas[7].valid, 1U);
+  EXPECT_EQ(x2.ue_meas[7].nof_reports, 0U);
+  EXPECT_EQ(x2.meas_reports, 0U);
+  EXPECT_EQ(x2.meas_serving_rsrp.nof, 0U);
+  EXPECT_FLOAT_EQ(x2.meas_serving_rsrp.avg, 0.0F);
+}
+
+TEST_F(aurora_core_test, ue_measurement_neighbours_are_truncated)
+{
+  std::vector<meas_neighbour> neigh;
+  for (uint16_t pci = 10; pci != 10 + AURORA_MAX_MEAS_NEIGH + 2; ++pci) {
+    neigh.push_back(meas_neighbour{pci, {-100.0F + pci, std::nullopt, std::nullopt}});
+  }
+  on_ue_meas_report(1, 0x4601, 1, meas_quantities{}, neigh.data(), neigh.size());
+  const aurora_metrics_ext& x = publish().ext;
+  EXPECT_EQ(x.ue_meas[1].nof_neigh, AURORA_MAX_MEAS_NEIGH);
+  EXPECT_EQ(x.ue_meas[1].serving.valid, 0U);
+  EXPECT_EQ(x.meas_neigh_reports, AURORA_MAX_MEAS_NEIGH + 2);
+  // The strongest neighbour is the last one, beyond neigh[].
+  EXPECT_FLOAT_EQ(x.meas_neigh_best_rsrp_avg, -100.0F + 10 + AURORA_MAX_MEAS_NEIGH + 1);
+  EXPECT_EQ(x.meas_ho_margin_nof, 0U);
+}
+
+TEST_F(aurora_core_test, cu_cp_snapshot_ues_cells_imeisvs_and_meas_slot_cleanup)
+{
+  on_ue_meas_report(4, 0x4601, 1, meas_quantities{-80.0F, std::nullopt, std::nullopt}, nullptr, 0);
+  on_ue_meas_report(5, 0x4602, 1, meas_quantities{-81.0F, std::nullopt, std::nullopt}, nullptr, 0);
+
+  std::array<cucp_ue_info, 3> ues;
+  ues[0] = {4, 0x4601, 1, 411, 1, 0x3569000000001ULL};
+  ues[1] = {6, 0x4603, 2, 412, 2, std::nullopt};
+  ues[2] = {8, 0x4604, 2, 412, 1, 0x3569000000001ULL};
+  std::array<cucp_cell_info, 2> cells = {cucp_cell_info{411, 0x66c000, 0x00f110, 1},
+                                         cucp_cell_info{412, 0x66c001, 0x00f110, 2}};
+  on_cu_cp_snapshot(ues.data(), ues.size(), cells.data(), cells.size(), nullptr, 0);
+
+  const aurora_metrics_ext& x = publish().ext;
+  ASSERT_EQ(x.cucp_ue_count, 3U);
+  EXPECT_EQ(x.cucp_imeisv_count, 1U); // Two UEs share one IMEISV.
+  EXPECT_EQ(x.cucp_ue[0].valid, 1U);
+  EXPECT_EQ(x.cucp_ue[0].cu_cp_ue_index, 4U);
+  EXPECT_EQ(x.cucp_ue[0].rnti, 0x4601U);
+  EXPECT_EQ(x.cucp_ue[0].gnb_du_id, 411U);
+  EXPECT_EQ(x.cucp_ue[0].rrc_state, AURORA_RRC_STATE_CONNECTED);
+  EXPECT_EQ(x.cucp_ue[0].has_imeisv, 1U);
+  EXPECT_EQ(x.cucp_ue[0].masked_imeisv, 0x3569000000001ULL);
+  EXPECT_EQ(x.cucp_ue[1].rrc_state, AURORA_RRC_STATE_INACTIVE);
+  EXPECT_EQ(x.cucp_ue[1].has_imeisv, 0U);
+  EXPECT_EQ(x.cucp_ue[3].valid, 0U);
+  ASSERT_EQ(x.cucp_cell_count, 2U);
+  EXPECT_EQ(x.cucp_cell[1].gnb_du_id, 412U);
+  EXPECT_EQ(x.cucp_cell[1].nci, 0x66c001U);
+  EXPECT_EQ(x.cucp_cell[1].pci, 2U);
+  EXPECT_EQ(x.cucp_cell[1].plmn, 0x00f110U);
+  EXPECT_EQ(x.cucp_cell[1].valid, 1U);
+  // UE 5 is gone from the CU-CP: its measurement slot is freed; UE 4 keeps its slot.
+  EXPECT_EQ(x.ue_meas[4].valid, 1U);
+  EXPECT_EQ(x.ue_meas[5].valid, 0U);
+
+  // A smaller snapshot clears the entries it no longer lists.
+  on_cu_cp_snapshot(ues.data(), 1, cells.data(), 1, nullptr, 0);
+  const aurora_metrics_ext& x2 = publish().ext;
+  EXPECT_EQ(x2.cucp_ue_count, 1U);
+  EXPECT_EQ(x2.cucp_ue[1].valid, 0U);
+  EXPECT_EQ(x2.cucp_imeisv_count, 1U);
+  EXPECT_EQ(x2.cucp_cell[1].valid, 0U);
+}
+
+TEST_F(aurora_core_test, ngap_pdu_session_deltas_causes_and_amf_connection_changes)
+{
+  ngap_amf_info amf;
+  amf.amf_index     = 0;
+  amf.amf_name      = "open5gs-amf0";
+  amf.connected     = true;
+  amf.pdu_requested = 5;
+  amf.pdu_setup     = 4;
+  amf.pdu_failed    = 1;
+  amf.cn_paging     = 2;
+  amf.pdu_failed_by_cause[60] = 1; // NAS cause.
+  on_amf_connection(0, false);     // Unknown to disconnected: not a transition.
+  on_amf_connection(0, true);
+  on_amf_connection(0, true);
+  on_cu_cp_snapshot(nullptr, 0, nullptr, 0, &amf, 1);
+
+  const aurora_metrics_ext& x = publish().ext;
+  ASSERT_EQ(x.ngap_amf_count, 1U);
+  const aurora_ngap_amf_t& a = x.ngap_amf[0];
+  EXPECT_STREQ(a.amf_name, "open5gs-amf0");
+  EXPECT_EQ(a.valid, 1U);
+  EXPECT_EQ(a.connected, 1U);
+  EXPECT_EQ(a.up_events, 1U);
+  EXPECT_EQ(a.down_events, 0U);
+  // First publication: the interval values are the totals.
+  EXPECT_EQ(a.pdu_requested, 5U);
+  EXPECT_EQ(a.pdu_setup, 4U);
+  EXPECT_EQ(a.pdu_failed, 1U);
+  EXPECT_EQ(a.pdu_failed_by_cause[AURORA_NGAP_CAUSE_NAS + 1], 1U);
+  EXPECT_EQ(a.cn_paging_total, 2U);
+
+  amf.pdu_requested = 7;
+  amf.pdu_setup     = 5;
+  amf.pdu_failed    = 2;
+  amf.pdu_failed_by_cause[0] = 1; // Radio network cause.
+  on_amf_connection(0, false);
+  amf.connected = false;
+  on_cu_cp_snapshot(nullptr, 0, nullptr, 0, &amf, 1);
+  const aurora_ngap_amf_t& a2 = publish().ext.ngap_amf[0];
+  EXPECT_EQ(a2.connected, 0U);
+  EXPECT_EQ(a2.up_events, 0U);
+  EXPECT_EQ(a2.down_events, 1U);
+  EXPECT_EQ(a2.pdu_requested, 2U);
+  EXPECT_EQ(a2.pdu_setup, 1U);
+  EXPECT_EQ(a2.pdu_failed, 1U);
+  EXPECT_EQ(a2.pdu_requested_total, 7U);
+  EXPECT_EQ(a2.pdu_setup_total, 5U);
+  EXPECT_EQ(a2.pdu_failed_total, 2U);
+  EXPECT_EQ(a2.pdu_failed_by_cause[0], 1U);
+  EXPECT_EQ(a2.pdu_failed_by_cause[60], 0U);
+  EXPECT_EQ(a2.pdu_failed_by_cause_total[60], 1U);
+  EXPECT_EQ(a2.cn_paging, 0U);
+}
+
+TEST_F(aurora_core_test, cu_cp_kpm_rrc_conn_number_is_the_rrc_connected_count)
+{
+  m->ran_type = RAN_CU_CP;
+  on_rrc_connection_change(+1, 0);
+  on_rrc_connection_change(+1, 0);
+  const aurora_metrics& r = publish();
+  EXPECT_STREQ(r.kpm_metrics[0].name, "RRC.ConnNumber");
+  EXPECT_EQ(r.kpm_metrics[0].value, 2U);
+  // A gNB keeps the MAC UE count.
+  m->ran_type = RAN_GNB;
+  EXPECT_EQ(publish().kpm_metrics[0].value, 0U);
 }
 
 TEST_F(aurora_core_test, full_csi_report_is_published_in_extension)
@@ -714,6 +1408,39 @@ TEST_F(aurora_core_test, rusage_and_timestamp)
   const aurora_metrics& r = publish();
   EXPECT_GT(r.ru_maxrss_kb, 0U);
   EXPECT_GE(r.timestamp_us, t0);
+}
+
+TEST_F(aurora_core_test, bufpool_gauges_and_central_cache_low_water_mark)
+{
+  // Smaller than the default pool: when another test already created the pool, the call keeps the existing one.
+  init_byte_buffer_segment_pool(1024, 256);
+  const uint64_t capacity = get_byte_buffer_segment_pool_capacity();
+
+  const aurora_metrics& r0 = publish();
+  EXPECT_EQ(r0.ext.bufpool_capacity_segments, capacity);
+  EXPECT_LE(r0.ext.bufpool_free_segments_approx, capacity);
+  EXPECT_LE(r0.ext.bufpool_central_cache_segments, r0.ext.bufpool_free_segments_approx);
+  EXPECT_LE(r0.ext.bufpool_central_cache_min_segments, r0.ext.bufpool_central_cache_segments);
+  const uint64_t free0 = r0.ext.bufpool_free_segments_approx;
+
+  // Hold enough segments to drain the local cache of this thread and take batches from the central cache.
+  constexpr unsigned           nof_buffers = 300;
+  std::vector<byte_buffer>     held;
+  const std::array<uint8_t, 8> payload{};
+  for (unsigned i = 0; i != nof_buffers; ++i) {
+    held.emplace_back(byte_buffer::create(payload).value());
+  }
+  const aurora_metrics& r1 = publish();
+  EXPECT_EQ(r1.ext.bufpool_capacity_segments, capacity);
+  EXPECT_LE(r1.ext.bufpool_free_segments_approx + nof_buffers, free0 + 64U);
+  EXPECT_LE(r1.ext.bufpool_central_cache_min_segments, r1.ext.bufpool_central_cache_segments);
+  const uint64_t min1 = r1.ext.bufpool_central_cache_min_segments;
+
+  // Releasing the segments raises the gauges, but not the low-water mark.
+  held.clear();
+  const aurora_metrics& r2 = publish();
+  EXPECT_GE(r2.ext.bufpool_free_segments_approx, r1.ext.bufpool_free_segments_approx);
+  EXPECT_EQ(r2.ext.bufpool_central_cache_min_segments, std::min(min1, r2.ext.bufpool_central_cache_segments));
 }
 
 extern "C" void aurora_thread_registry_init(const aurora_thread_config_t* cfg);

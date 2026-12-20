@@ -97,6 +97,19 @@ public:
   // See interface for documentation.
   std::vector<cu_cp_metrics_report::du_info> handle_du_metrics_report_request() const override;
 
+  /// \brief Calls \c fn with the configuration context of every DU that completed F1 Setup.
+  ///
+  /// Unlike handle_du_metrics_report_request(), it does not read and reset the RRC metrics of the DUs.
+  template <typename Fn>
+  void for_each_du_context(Fn&& fn) const
+  {
+    for (const auto& du : du_db) {
+      if (const du_configuration_context* ctx = du.second.processor->get_context()) {
+        fn(*ctx);
+      }
+    }
+  }
+
   /// Gets the number of F1AP UEs.
   size_t get_nof_f1ap_ues() const;
 

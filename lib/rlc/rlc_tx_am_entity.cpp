@@ -158,7 +158,8 @@ void rlc_tx_am_entity::discard_sdu(uint32_t pdcp_sn_start, uint32_t block_size)
 size_t rlc_tx_am_entity::pull_pdu(span<uint8_t> rlc_pdu_buf) noexcept OCUDU_RTSAN_NONBLOCKING
 {
   std::chrono::time_point<std::chrono::steady_clock> pull_begin;
-  if (metrics_low.is_enabled()) {
+  const bool                                         measure_pull = metrics_low.measure_latency();
+  if (measure_pull) {
     pull_begin = std::chrono::steady_clock::now();
   }
 
@@ -201,7 +202,7 @@ size_t rlc_tx_am_entity::pull_pdu(span<uint8_t> rlc_pdu_buf) noexcept OCUDU_RTSA
 
     // Update metrics
     metrics_low.metrics_add_ctrl_pdus(1, pdu_len);
-    if (metrics_low.is_enabled()) {
+    if (measure_pull) {
       auto pdu_latency =
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pull_begin);
       metrics_low.metrics_add_pdu_latency_ns(pdu_latency.count());
@@ -217,7 +218,7 @@ size_t rlc_tx_am_entity::pull_pdu(span<uint8_t> rlc_pdu_buf) noexcept OCUDU_RTSA
     pcap.push_pdu(pcap_context, rlc_pdu_buf.subspan(0, pdu_len));
 
     // Update metrics
-    if (metrics_low.is_enabled()) {
+    if (measure_pull) {
       auto pdu_latency =
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pull_begin);
       metrics_low.metrics_add_pdu_latency_ns(pdu_latency.count());
@@ -245,7 +246,7 @@ size_t rlc_tx_am_entity::pull_pdu(span<uint8_t> rlc_pdu_buf) noexcept OCUDU_RTSA
 
   size_t pdu_len = build_new_pdu(rlc_pdu_buf);
   pcap.push_pdu(pcap_context, rlc_pdu_buf.subspan(0, pdu_len));
-  if (metrics_low.is_enabled()) {
+  if (measure_pull) {
     auto pdu_latency =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pull_begin);
     metrics_low.metrics_add_pdu_latency_ns(pdu_latency.count());

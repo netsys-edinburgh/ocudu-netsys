@@ -55,6 +55,19 @@ int aurora_influx_set_header(const char *header,
  */
 int aurora_influx_send_row(const char *row);
 
+/*
+ * Queues one point "<measurement><common tags>,<tagset> <fieldset> <timestamp>" for the next
+ * aurora_influx_flush_points(). @tagset ("k=v,k=v", may be NULL or empty) and @fieldset ("k=v,k=v", numeric
+ * values) are written as given: the caller escapes them. Points without fields are dropped. Returns 0, or -1 when
+ * the output is not open.
+ */
+int aurora_influx_send_point(const char *measurement, const char *tagset, const char *fieldset,
+                             unsigned long long timestamp_us);
+
+/* Sends the queued points. Returns 0 when sent or nothing was queued, -1 when Telegraf is not reachable (the points
+ * are dropped). */
+int aurora_influx_flush_points(void);
+
 /* Points sent / rows dropped since start. */
 unsigned long aurora_influx_rows_sent(void);
 unsigned long aurora_influx_rows_dropped(void);

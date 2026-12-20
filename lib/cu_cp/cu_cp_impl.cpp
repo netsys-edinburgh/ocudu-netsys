@@ -260,6 +260,11 @@ bool cu_cp_impl::start()
         statistics_report_timer.set(cfg.metrics.statistics_report_period,
                                     [this]() { on_statistics_report_timer_expired(); });
         statistics_report_timer.run();
+        if (aurora::is_active()) {
+          aurora_snapshot_timer = cfg.services.timers->create_unique_timer(*cfg.services.cu_cp_executor);
+          aurora_snapshot_timer.set(aurora::collection_interval(), [this]() { on_aurora_snapshot_timer_expired(); });
+          aurora_snapshot_timer.run();
+        }
         if (cfg.metrics_notifier != nullptr and cfg.metrics.metrics_report_period.count() != 0) {
           periodic_metric_report_request metric_cfg{cfg.metrics.metrics_report_period, cfg.metrics_notifier};
           metrics_session = metrics_hdlr.create_periodic_report_session(metric_cfg);
@@ -333,6 +338,7 @@ void cu_cp_impl::stop()
   while (not cfg.services.cu_cp_executor->execute([this, token = ev.get_token()]() {
     // Stop statistics gathering.
     statistics_report_timer.stop();
+    aurora_snapshot_timer.stop();
     if (metrics_session != nullptr) {
       metrics_session->stop();
     }
@@ -1859,6 +1865,24 @@ void cu_cp_impl::handle_measurement_report(cu_cp_ue_index_t ue_index, const rrc_
     }
   }
 
+  // AURORA per-UE measurement report (serving and neighbour cells).
+  if (aurora::is_active()) {
+    auto to_aurora = [](const cu_cp_ue_meas_report::cell_meas& c) {
+      return aurora::meas_quantities{c.rsrp_dbm, c.rsrq_db, c.sinr_db};
+    };
+    std::vector<aurora::meas_neighbour> neighbours;
+    neighbours.reserve(report.neighbors.size());
+    for (const auto& n : report.neighbors) {
+      neighbours.push_back(aurora::meas_neighbour{n.pci, to_aurora(n.meas)});
+    }
+    aurora::on_ue_meas_report(static_cast<unsigned>(ue_index),
+                              static_cast<uint16_t>(report.rnti),
+                              report.serving_pci,
+                              to_aurora(report.serving),
+                              neighbours.data(),
+                              neighbours.size());
+  }
+
   std::lock_guard<std::mutex> lock(meas_buf_mutex);
   meas_buf.push_back(std::move(report));
 }
@@ -2343,6 +2367,66 @@ cu_cp_impl::handle_inter_cu_handover_request(const cu_cp_inter_cu_handover_reque
       ngap->get_ngap_location_reporting_handler(),
       cfg.security.default_security_indication,
       logger);
+}
+
+static_assert(aurora::ngap_nof_causes == NOF_CAUSES, "AURORA NGAP cause count differs from OCUDU");
+
+void cu_cp_impl::on_aurora_snapshot_timer_expired()
+{
+  std::vector<aurora::cucp_ue_info> ues;
+  ues.reserve(ue_mng.get_nof_ues());
+  ue_mng.for_each_ue([&ues](cu_cp_ue_index_t ue_index, const cu_cp_ue& ue) {
+    aurora::cucp_ue_info& u = ues.emplace_back();
+    u.cu_cp_ue_index        = static_cast<unsigned>(ue_index);
+    u.rnti                  = static_cast<uint16_t>(ue.get_c_rnti());
+    u.pci                   = ue.get_pci();
+    u.gnb_du_id             = static_cast<uint64_t>(ue.get_du_id());
+    u.masked_imeisv         = ue.get_masked_imeisv();
+    // Same rule as ue_manager::handle_ue_metrics_report_request(): a UE without RRC context is idle.
+    u.rrc_state = ue.get_rrc_ue() == nullptr
+                      ? 0
+                      : static_cast<uint8_t>(ue.get_rrc_ue()->get_rrc_ue_control_message_handler().get_rrc_state());
+  });
+
+  std::vector<aurora::cucp_cell_info> cells;
+  du_db.for_each_du_context([&cells](const du_configuration_context& du) {
+    for (const du_cell_configuration& cell : du.served_cells) {
+      aurora::cucp_cell_info& c = cells.emplace_back();
+      c.gnb_du_id               = static_cast<uint64_t>(du.id);
+      c.nci                     = cell.cgi.nci.value();
+      c.plmn_bcd                = cell.cgi.plmn_id.to_bcd();
+      c.pci                     = cell.pci;
+    }
+  });
+
+  // The NGAP reports own the AMF names that the AURORA entries point to.
+  std::vector<ngap_info>             ngap_reports;
+  std::vector<aurora::ngap_amf_info> amfs;
+  ngap_db.for_each_ngap_info([&](cu_cp_amf_index_t amf_index, ngap_info info) {
+    ngap_reports.push_back(std::move(info));
+    aurora::ngap_amf_info& a = amfs.emplace_back();
+    a.amf_index              = static_cast<unsigned>(amf_index);
+  });
+  for (size_t i = 0; i != amfs.size(); ++i) {
+    const ngap_info&       info = ngap_reports[i];
+    aurora::ngap_amf_info& a    = amfs[i];
+    a.amf_name                  = info.amf_name;
+    a.connected                 = info.connected;
+    a.cn_paging                 = info.metrics.nof_cn_initiated_paging_requests;
+    for (const auto& [snssai, pdu] : info.metrics.pdu_session_metrics) {
+      a.pdu_requested += pdu.nof_pdu_sessions_requested_to_setup;
+      a.pdu_setup += pdu.nof_pdu_sessions_successfully_setup;
+      for (unsigned k = 0; k != pdu.nof_pdu_sessions_failed_to_setup.size() && k != aurora::ngap_nof_causes; ++k) {
+        a.pdu_failed_by_cause[k] += pdu.nof_pdu_sessions_failed_to_setup.get_count(k);
+        a.pdu_failed += pdu.nof_pdu_sessions_failed_to_setup.get_count(k);
+      }
+    }
+  }
+
+  aurora::on_cu_cp_snapshot(ues.data(), ues.size(), cells.data(), cells.size(), amfs.data(), amfs.size());
+
+  // The timer is one-shot: re-arm it for the next interval.
+  aurora_snapshot_timer.run();
 }
 
 void cu_cp_impl::on_statistics_report_timer_expired()

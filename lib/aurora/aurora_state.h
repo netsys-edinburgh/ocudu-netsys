@@ -88,6 +88,10 @@ struct hist_acc {
   void drain(aurora_hist_t& out);
 };
 
+/// DU-high MAC DL slot processing stage.
+enum duh_stage : unsigned { duh_wall, duh_dequeue, duh_sched, duh_dl_tti, duh_tx_data, duh_ul_tti, duh_slot_ind_gap,
+                            duh_rlc_pull, nof_duh_stages };
+
 /// Running min/max/sum/count of an interval quantity.
 struct stat_acc {
   std::atomic<uint32_t> count{0};
@@ -101,6 +105,33 @@ struct stat_acc {
     add(sum, uint64_t{v});
     atomic_min(min_val, v);
     atomic_max(max_val, v);
+  }
+  void reset()
+  {
+    set(count, 0U);
+    set(sum, uint64_t{0});
+    set(min_val, u32_max);
+    set(max_val, 0U);
+  }
+};
+
+/// Interval count/sum/max of a latency, without the min CAS of stat_acc (hot paths: RLC pulls, PDCP SDUs).
+struct sum_max_acc {
+  std::atomic<uint32_t> count{0};
+  std::atomic<uint64_t> sum{0};
+  std::atomic<uint64_t> max_val{0};
+
+  void record(uint64_t v)
+  {
+    add(count, 1U);
+    add(sum, v);
+    atomic_max(max_val, v);
+  }
+  void reset()
+  {
+    set(count, 0U);
+    set(sum, uint64_t{0});
+    set(max_val, uint64_t{0});
   }
 };
 
@@ -183,6 +214,7 @@ struct mac_ue_acc {
   std::atomic<uint32_t>                              dl_harq_errors{0}, ul_harq_errors{0};
   std::atomic<uint32_t>                              ulsch_dtx{0};
   std::atomic<uint32_t>                              dl_ok{0}, dl_nok{0}, ul_ok{0}, ul_nok{0};
+  std::atomic<uint32_t>                              dl_dtx{0}; ///< Subset of dl_nok.
   std::atomic<bool>                                  dl_granted{false}, ul_granted{false};
 
   // Last-value gauges.
@@ -203,6 +235,9 @@ struct mac_ue_acc {
   // UL L1 measurements of the interval (FAPI CRC.indication / UCI.indication).
   db_acc pusch_rsrp, pusch_rssi, pucch_rsrp, pucch_rssi;
   std::array<std::atomic<uint32_t>, static_cast<unsigned>(invalid_uci::nof_kinds)> invalid_uci_cnt{};
+
+  // Scheduler delays of the interval, in us.
+  std::array<stat_acc, static_cast<unsigned>(sched_delay::nof_kinds)> sched_delay_us;
 
   // Last DL buffer occupancy per logical channel.
   std::array<std::atomic<uint32_t>, max_lcids> dl_bo{};
@@ -228,6 +263,7 @@ struct rlc_bearer_acc {
   std::atomic<uint32_t>                                                               mode{0};
   std::array<std::atomic<uint64_t>, static_cast<unsigned>(rlc_counter::nof_counters)> c{};
   std::array<std::atomic<uint32_t>, static_cast<unsigned>(rlc_gauge::nof_gauges)>     g{};
+  sum_max_acc tx_sdu_lat_us, rx_sdu_lat_us, pull_lat_ns;
 };
 
 struct pdcp_bearer_acc {
@@ -237,6 +273,10 @@ struct pdcp_bearer_acc {
   std::array<std::atomic<uint64_t>, static_cast<unsigned>(pdcp_counter::nof_counters)> c{};
   std::atomic<uint64_t> latency_sum_ns{0}, sojourn_sum_ns{0};
   std::atomic<uint32_t> latency_count{0}, sojourn_count{0};
+  std::atomic<uint64_t> sojourn_max_ns{0};
+  /// RX crypto cost, written from the security engine threads.
+  sum_max_acc rx_proc_ns;
+  sum_max_acc rx_sojourn_ns;
 };
 
 struct gtp_tunnel_acc {
@@ -255,6 +295,131 @@ struct du_ho_acc {
   std::atomic<uint64_t> gnb_du_id{0};
   std::atomic<uint32_t> attempts{0}, success{0};             ///< Interval.
   std::atomic<uint32_t> attempts_total{0}, success_total{0}; ///< Cumulative.
+};
+
+/// RRC re-establishments and time-weighted RRC connection counts of the CU-CP. RRC events and the publisher take the
+/// mutex: the events are rare and run on the CU-CP executor, never on a slot path.
+struct rrc_acc {
+  static constexpr unsigned nof_reest = static_cast<unsigned>(rrc_reest_event::nof_events);
+
+  std::mutex                         mutex;
+  std::array<uint32_t, nof_reest>    reest{};       ///< Interval.
+  std::array<uint32_t, nof_reest>    reest_total{}; ///< Cumulative.
+  int32_t                            conn_cur = 0, inactive_cur = 0;
+  uint32_t                           conn_max = 0, inactive_max = 0;
+  /// Integral of the counts over the interval, in UE x ns.
+  double   conn_area = 0, inactive_area = 0;
+  uint64_t last_change_ns = 0;
+  /// Start of the current interval, set by start() and by every publication.
+  uint64_t iv_start_ns = 0;
+
+  /// Adds the counts held since the last change (or the interval start) to the integrals.
+  void close_segment(uint64_t now_ns)
+  {
+    const uint64_t from = std::max(last_change_ns, iv_start_ns);
+    if (now_ns > from) {
+      conn_area += double(conn_cur) * double(now_ns - from);
+      inactive_area += double(inactive_cur) * double(now_ns - from);
+    }
+    last_change_ns = now_ns;
+  }
+};
+
+/// Min/max/sum/count of a measured quantity (CU-CP measurement reports, under meas_acc::mutex).
+struct meas_pool {
+  uint32_t n   = 0;
+  double   sum = 0;
+  float    min = 0, max = 0;
+
+  void record(float v)
+  {
+    min = n == 0 ? v : std::min(min, v);
+    max = n == 0 ? v : std::max(max, v);
+    sum += v;
+    ++n;
+  }
+};
+
+/// Last measurement report of one CU-CP UE.
+struct ue_meas_slot {
+  bool             valid = false;
+  aurora_ue_meas_t last{};
+  uint32_t         nof_reports = 0; ///< Interval.
+};
+
+/// UE measurement reports of the CU-CP. Reports arrive on the CU-CP executor at a few per second per UE; the hook and
+/// the publisher take the mutex.
+struct meas_acc {
+  std::mutex                              mutex;
+  std::array<ue_meas_slot, max_nof_ues>   ues;
+  meas_pool                               serving_rsrp, serving_rsrq, serving_sinr;
+  uint32_t                                reports = 0, neigh_reports = 0;
+  meas_pool                               neigh_best_rsrp, ho_margin_rsrp;
+};
+
+/// Cumulative NGAP counters of one AMF.
+struct amf_counters {
+  uint32_t                              pdu_requested = 0, pdu_setup = 0, pdu_failed = 0, cn_paging = 0;
+  std::array<uint32_t, ngap_nof_causes> pdu_failed_by_cause{};
+};
+
+/// One AMF in the latest CU-CP snapshot.
+struct amf_snapshot {
+  unsigned     amf_index = 0;
+  char         name[AURORA_AMF_NAME_LEN]{};
+  bool         connected = false;
+  amf_counters totals;
+};
+
+/// Latest CU-CP snapshot (UEs, served cells, AMFs), written by on_cu_cp_snapshot() once per interval on the CU-CP
+/// executor and copied by the publisher under the mutex.
+struct cucp_acc {
+  std::mutex                                       mutex;
+  std::array<aurora_cucp_ue_t, max_nof_ues>        ues{};
+  uint32_t                                         nof_ues      = 0;
+  uint32_t                                         imeisv_count = 0;
+  std::array<aurora_cucp_cell_t, AURORA_MAX_CUCP_CELLS> cells{};
+  uint32_t                                         nof_cells = 0;
+  std::array<amf_snapshot, AURORA_MAX_AMFS>        amfs{};
+  uint32_t                                         nof_amfs = 0;
+
+  /// AMF connection transitions per AMF index % AURORA_MAX_AMFS (interval), and the last state (0: unknown,
+  /// 1: disconnected, 2: connected).
+  std::array<std::atomic<uint32_t>, AURORA_MAX_AMFS> amf_up{}, amf_down{};
+  std::array<std::atomic<uint32_t>, AURORA_MAX_AMFS> amf_state{};
+
+  /// Publisher-only: totals published last time per AMF index % AURORA_MAX_AMFS, for the interval deltas.
+  struct prev_totals {
+    bool         valid = false;
+    char         name[AURORA_AMF_NAME_LEN]{};
+    amf_counters totals;
+  };
+  std::array<prev_totals, AURORA_MAX_AMFS> prev;
+};
+
+/// L1 FAPI P7 boundary accumulators of one sector (Version 7 extension). Interval values, except the persistent
+/// last-slot state and numerology.
+struct fapi_sector_acc {
+  std::atomic<uint32_t> slot_ind{0}, slot_missed{0}, slot_non_advancing{0};
+  stat_acc              slot_interval_ns, slot_jitter_ns;
+  std::atomic<uint32_t> dl_tti_req{0}, ul_tti_req{0}, ul_dci_req{0}, tx_data_req{0}, ul_dci_pdcch{0}, tx_data_pdus{0};
+  std::array<std::atomic<uint32_t>, fapi_nof_dl_pdu_types> dl_pdus{};
+  std::array<std::atomic<uint32_t>, fapi_nof_ul_pdu_types> ul_pdus{};
+  std::atomic<uint64_t>                                    tx_data_bytes{0}, rx_data_bytes{0};
+  std::atomic<uint32_t> rx_data_ind{0}, rx_data_empty{0}, crc_ind{0}, crc_ko{0}, srs_ind{0}, rach_ind{0},
+      prach_preambles{0}, err_ind{0};
+  /// UCI.indications: PUSCH, PUCCH format 0/1, PUCCH format 2/3/4.
+  std::array<std::atomic<uint32_t>, 3> uci_ind{};
+  db_acc                               prach_pwr, prach_rssi, prach_snr;
+  stat_acc                             prach_ta_tc, ul_lag_slots;
+
+  /// Extended slot count of the last SLOT.indication, UINT64_MAX before the first.
+  std::atomic<uint64_t> last_slot_count{std::numeric_limits<uint64_t>::max()};
+  /// Monotonic time of the last SLOT.indication, in ns.
+  std::atomic<uint64_t> last_slot_ns{0};
+  std::atomic<uint32_t> numerology{0};
+  /// Set by the first FAPI message of the sector.
+  std::atomic<uint32_t> valid{0};
 };
 
 struct global_state {
@@ -285,10 +450,39 @@ struct global_state {
   std::mutex                               ho_dus_mutex; ///< Serializes DU slot allocation (rare events).
   std::atomic<uint32_t>                    ho_prep_attempts{0}, ho_prep_success{0};
   std::atomic<uint32_t>                    ho_prep_attempts_total{0}, ho_prep_success_total{0};
+  /// HO execution attempts of source DUs that found no free ho_dus entry (cumulative).
+  std::atomic<uint32_t>                    ho_du_overflow{0};
   std::atomic<uint64_t>                 gtp_unknown_teid{0};
+
+  // MAC scheduler (Version 4 extension).
+  std::array<std::atomic<uint32_t>, sched_lat_hist_bins> sched_lat_hist{};
+  std::atomic<uint32_t> failed_dl_pdcch{0}, failed_ul_pdcch{0}, failed_common_dl_pdcch{0}, failed_common_ul_pdcch{0},
+      failed_uci{0}, failed_fallback_uci{0};
+  std::atomic<uint32_t>                                          ue_reconf{0};
+  std::atomic<uint32_t>                                          fapi_err_total{0};
+  std::array<std::atomic<uint32_t>, AURORA_FAPI_ERR_CODES>       fapi_err_code{};
+  std::array<std::atomic<uint32_t>, AURORA_FAPI_ERR_MSGS>        fapi_err_msg{};
+
+  // DU-high MAC DL slot processing, in ns, indexed by duh_stage.
+  std::array<stat_acc, nof_duh_stages> duh_lat_ns;
+  std::atomic<uint32_t>                duh_vol_ctxsw{0}, duh_invol_ctxsw{0};
+  std::atomic<uint64_t>                duh_slot_dur_ns{0};
+  stat_acc                             mac_ul_decode_ns;
+
+  // RLC MAC pull latency pooled over the bearers (Version 5 extension).
+  std::array<std::atomic<uint32_t>, AURORA_RLC_PULL_LAT_BINS> rlc_pull_hist{};
+  sum_max_acc                                                 rlc_pull_ns;
 
   f1c_acc f1c;
   f1u_acc f1u;
+
+  // CU-CP (Version 6 extension).
+  rrc_acc  rrc;
+  meas_acc meas;
+  cucp_acc cucp;
+
+  // L1 FAPI P7 boundary per sector (Version 7 extension).
+  std::array<fapi_sector_acc, max_rc_cells> fapi_sectors;
 
   std::array<mac_ue_acc, max_nof_ues>                                  mac_ues;
   /// Sink for per-UE updates of grants whose UE slot is not owned (never published).
@@ -312,6 +506,9 @@ void publish_interval(aurora_metrics& out, global_state& st);
 void init_shm_content(aurora_metrics& out, const config& cfg);
 
 uint64_t monotonic_ns();
+
+/// Samples the byte_buffer segment pool gauges into the version 8 extension fields (publisher thread only).
+void publish_bufpool(aurora_metrics_ext& x);
 
 } // namespace detail
 } // namespace aurora

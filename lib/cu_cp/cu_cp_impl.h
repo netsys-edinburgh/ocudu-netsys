@@ -307,6 +307,9 @@ private:
 
   void on_statistics_report_timer_expired();
 
+  /// Sends the CU-CP UEs, the served cells of the DUs and the AMFs to AURORA.
+  void on_aurora_snapshot_timer_expired();
+
   cu_cp_configuration cfg;
 
   // Logger.
@@ -378,6 +381,9 @@ private:
   metrics_handler_impl metrics_hdlr;
 
   unique_timer statistics_report_timer;
+
+  // AURORA CU-CP snapshot, once per AURORA collection interval while AURORA runs.
+  unique_timer aurora_snapshot_timer;
 
   std::atomic<bool> stopped{false};
 

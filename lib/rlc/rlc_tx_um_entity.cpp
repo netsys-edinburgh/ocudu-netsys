@@ -134,7 +134,8 @@ size_t rlc_tx_um_entity::pull_pdu(span<uint8_t> mac_sdu_buf) noexcept OCUDU_RTSA
   logger.log_debug("MAC opportunity. grant_len={}", grant_len);
 
   std::chrono::time_point<std::chrono::steady_clock> pull_begin;
-  if (metrics_low.is_enabled()) {
+  const bool                                         measure_pull = metrics_low.measure_latency();
+  if (measure_pull) {
     pull_begin = std::chrono::steady_clock::now();
   }
 
@@ -226,7 +227,7 @@ size_t rlc_tx_um_entity::pull_pdu(span<uint8_t> mac_sdu_buf) noexcept OCUDU_RTSA
       sdu.buf.clear();
     }
     next_so = 0;
-    if (metrics_low.is_enabled()) {
+    if (metrics_low.measure_latency()) {
       auto sdu_latency =
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sdu.time_of_arrival);
       metrics_low.metrics_add_sdu_latency_us(sdu_latency.count() / 1000);
@@ -254,7 +255,7 @@ size_t rlc_tx_um_entity::pull_pdu(span<uint8_t> mac_sdu_buf) noexcept OCUDU_RTSA
   } else {
     metrics_low.metrics_add_pdus_with_segmentation_um(1, pdu_size);
   }
-  if (metrics_low.is_enabled()) {
+  if (measure_pull) {
     auto pdu_latency =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pull_begin);
     metrics_low.metrics_add_pdu_latency_ns(pdu_latency.count());

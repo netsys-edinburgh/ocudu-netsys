@@ -5,6 +5,7 @@
 #include "cell_metrics_handler.h"
 #include "../config/cell_configuration.h"
 #include "../uci_scheduling/uci_indication_selector.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/ocudulog/ocudulog.h"
 #include "ocudu/ran/prach/rach_config_common.h"
 #include "ocudu/ran/resource_allocation/rb_bitmap.h"
@@ -199,6 +200,9 @@ void cell_metrics_handler::handle_crc_indication(slot_point                   sl
       u.data.pusch_ta.update(crc_pdu.time_advance_offset.value().to_seconds());
     }
     u.data.sum_crc_delay_slots += last_slot_tx.without_hyper_sfn() - sl_rx;
+    aurora::on_sched_delay(crc_pdu.ue_index,
+                           aurora::sched_delay::crc,
+                           slots_to_us(static_cast<unsigned>(last_slot_tx.without_hyper_sfn() - sl_rx)));
     u.data.max_crc_delay_slots =
         std::max(static_cast<unsigned>(last_slot_tx.without_hyper_sfn() - sl_rx), u.data.max_crc_delay_slots);
   }
@@ -241,6 +245,9 @@ void cell_metrics_handler::handle_uci_with_harq_ack(du_ue_index_t ue_index, slot
   if (ues.contains(ue_index)) {
     auto& u    = ues[ue_index];
     auto  diff = last_slot_tx.without_hyper_sfn() - sl_rx;
+    aurora::on_sched_delay(ue_index,
+                           pucch ? aurora::sched_delay::pucch_harq : aurora::sched_delay::pusch_harq,
+                           slots_to_us(static_cast<unsigned>(diff)));
     if (pucch) {
       u.data.sum_pucch_harq_delay_slots += diff;
       u.data.max_pucch_harq_delay_slots = std::max(static_cast<unsigned>(diff), u.data.max_pucch_harq_delay_slots);
@@ -365,6 +372,7 @@ void cell_metrics_handler::handle_ul_phr_indication(const ul_phr_indication_mess
       u.last_phr       = (rg.start() + rg.stop()) / 2;
       auto diff        = last_slot_tx.without_hyper_sfn() - phr_ind.slot_rx;
       u.data.sum_ul_ce_delay_slots += diff;
+      aurora::on_sched_delay(phr_ind.ue_index, aurora::sched_delay::ul_ce, slots_to_us(static_cast<unsigned>(diff)));
       u.data.max_ul_ce_delay_slots = std::max(static_cast<unsigned>(diff), u.data.max_ul_ce_delay_slots);
       ++u.data.nof_ul_ces;
     }
@@ -389,6 +397,10 @@ void cell_metrics_handler::handle_dl_buffer_state_indication(const dl_buffer_sta
           // Edge trigger from positive -> 0.
           // Save latency and reset count.
           const unsigned flush_delay_slots = last_slot_tx.without_hyper_sfn() - oldest_bo_slot;
+          aurora::on_sched_delay(dl_bs.ue_index,
+                                 dl_bs.lcid == LCID_SRB0 ? aurora::sched_delay::srb0_flush
+                                                         : aurora::sched_delay::srb1_flush,
+                                 slots_to_us(flush_delay_slots));
           if (dl_bs.lcid == LCID_SRB0) {
             u.data.max_dl_lcid0_flush_delay_slots = flush_delay_slots;
           } else {
@@ -551,6 +563,9 @@ void cell_metrics_handler::handle_slot_result(slot_point_extended       sl_tx,
     }
     u.last_dl_olla = dl_grant.context.olla_offset;
     if (u.data.last_pdsch_slot.valid()) {
+      aurora::on_sched_delay(it->second,
+                             aurora::sched_delay::pdsch_distance,
+                             slots_to_us(static_cast<unsigned>(last_slot_tx.without_hyper_sfn() - u.data.last_pdsch_slot)));
       u.data.max_pdsch_distance_slots =
           std::max(static_cast<unsigned>(last_slot_tx.without_hyper_sfn() - u.data.last_pdsch_slot),
                    u.data.max_pdsch_distance_slots);
@@ -584,12 +599,16 @@ void cell_metrics_handler::handle_slot_result(slot_point_extended       sl_tx,
     if (u.oldest_unserved_sr_slot.valid()) {
       unsigned sr_to_pusch_delay = last_slot_tx.without_hyper_sfn() - u.oldest_unserved_sr_slot;
       u.data.sum_sr_to_pusch_delay_slots += sr_to_pusch_delay;
+      aurora::on_sched_delay(it->second, aurora::sched_delay::sr_to_pusch, slots_to_us(sr_to_pusch_delay));
       u.data.max_sr_to_pusch_delay_slots = std::max(sr_to_pusch_delay, u.data.max_sr_to_pusch_delay_slots);
       u.oldest_unserved_sr_slot.clear();
       u.data.count_handled_sr++;
     }
     ++u.data.nof_puschs;
     if (u.data.last_pusch_slot.valid()) {
+      aurora::on_sched_delay(it->second,
+                             aurora::sched_delay::pusch_distance,
+                             slots_to_us(static_cast<unsigned>(last_slot_tx.without_hyper_sfn() - u.data.last_pusch_slot)));
       u.data.max_pusch_distance_slots =
           std::max(static_cast<unsigned>(last_slot_tx.without_hyper_sfn() - u.data.last_pusch_slot),
                    u.data.max_pusch_distance_slots);

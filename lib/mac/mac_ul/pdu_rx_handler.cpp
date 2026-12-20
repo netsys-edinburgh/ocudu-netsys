@@ -84,9 +84,14 @@ bool pdu_rx_handler::handle_rx_pdu(slot_point sl_rx, du_cell_index_t cell_index,
   const auto                  t0             = std::chrono::steady_clock::now();
   mac_ul_cell_metric_handler* cell_ul_metric = cell_metrics.contains(cell_index) ? cell_metrics[cell_index] : nullptr;
   auto                        record_lat     = make_scope_exit([&]() {
-    if (cell_ul_metric != nullptr) {
-      cell_ul_metric->add_sample(std::chrono::steady_clock::now() - t0);
+    if (cell_ul_metric == nullptr and not aurora::is_active()) {
+      return;
     }
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    if (cell_ul_metric != nullptr) {
+      cell_ul_metric->add_sample(elapsed);
+    }
+    aurora::on_mac_ul_pdu(elapsed);
   });
   trace_point rx_tp = up_tracer.now();
   // > Store PCAP

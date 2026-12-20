@@ -5,8 +5,14 @@
 #include "ocudu/ran/csi_rs/csi_meas_config.h"
 #include "ocudu/ran/resource_allocation/rb_bitmap.h"
 #include "ocudu/scheduler/result/sched_result.h"
+#include "ocudu/scheduler/scheduler_metrics.h"
 
 using namespace ocudu;
+
+static_assert(aurora::sched_lat_hist_bins == scheduler_cell_metrics::latency_hist_bins,
+              "AURORA and scheduler latency histogram bins differ");
+static_assert(aurora::sched_lat_hist_bin_width.count() == scheduler_cell_metrics::nof_usec_per_bin,
+              "AURORA and scheduler latency histogram bin widths differ");
 
 namespace {
 
@@ -62,6 +68,18 @@ void ocudu::aurora_report_slot_result(const cell_configuration&  cell_cfg,
     g.sfn        = sl_tx.sfn();
     g.slot_index = sl_tx.slot_index();
     aurora::on_pusch_grant(g);
+  }
+
+  const failed_alloc_attempts& failed = result.failed_attempts;
+  aurora::sched_failed_allocs  f;
+  f.dl_pdcch        = failed.dl_pdcch;
+  f.ul_pdcch        = failed.ul_pdcch;
+  f.common_dl_pdcch = failed.common_dl_pdcch;
+  f.common_ul_pdcch = failed.common_ul_pdcch;
+  f.uci             = failed.uci;
+  f.fallback_uci    = failed.fallback_uci_allocs;
+  if (f.any()) {
+    aurora::on_sched_failed_allocs(f);
   }
 
   aurora::on_scheduler_slot(static_cast<unsigned>(cell_cfg.params.pci),

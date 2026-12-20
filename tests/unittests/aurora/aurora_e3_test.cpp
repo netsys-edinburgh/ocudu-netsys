@@ -46,6 +46,37 @@ std::unique_ptr<aurora_metrics> make_snapshot()
   m->ext.ul_phy[3].pusch_rsrp.avg              = -71.5F;
   m->ext.ul_phy[3].invalid_uci.pucch_f0f1_harq = 2;
   m->ext.ul_phy_pucch_rssi.nof                 = 9;
+  m->ext.sched_ue[3].rnti                                       = 0x4601;
+  m->ext.sched_ue[3].dl_harq_ack                                = 7;
+  m->ext.sched_ue[3].ta_tc                                      = -12;
+  m->ext.ue_ext[3].rnti                                         = 0x4601;
+  m->ext.ue_ext[3].dl_harq_dtx                                  = 2;
+  m->ext.ho_du_overflow                                         = 5;
+  m->ext.sched_ue[3].delay[AURORA_SCHED_DELAY_CRC].nof          = 2;
+  m->ext.sched_ue[3].delay[AURORA_SCHED_DELAY_CRC].max_ms       = 1.5F;
+  m->ext.sched_latency_hist[9]                                  = 3;
+  m->ext.sched_failed.uci                                       = 5;
+  m->ext.sched_err_ind.total                                    = 2;
+  m->ext.sched_err_ind.by_code[4]                               = 2;
+  m->ext.sched_err_ind.by_msg[AURORA_FAPI_ERR_MSG_DL_TTI]       = 2;
+  m->ext.sched_delay[AURORA_SCHED_DELAY_SR_TO_PUSCH].avg_ms     = 4.25F;
+  m->ext.duh_wall.nof                                           = 10;
+  m->ext.duh_wall.max_us                                        = 321.0F;
+  m->ext.duh_cpu_pct                                            = 12.5F;
+  m->ext.duh_ul_pdus                                            = 6;
+  m->ext.rlc_rb_ext[3][4].rnti                                  = 0x4601;
+  m->ext.rlc_rb_ext[3][4].tx_sdu_dropped                        = 3;
+  m->ext.rlc_rb_ext[3][4].tx_pull_lat_nof                       = 2;
+  m->ext.rlc_rb_ext[3][4].tx_pull_lat_max_ns                    = 9000;
+  m->ext.rlc_pull_lat_hist[7]                                   = 2;
+  m->ext.rlc_pull_lat_nof                                       = 2;
+  m->pdcp_rb_stats[5][4].rnti                                   = 6;
+  m->pdcp_rb_stats[5][4].rbid                                   = 1;
+  m->ext.pdcp_rb_ext[5][4].rnti                                 = 6;
+  m->ext.pdcp_rb_ext[5][4].rx_cpu_pct                           = 2.5F;
+  m->ext.pdcp_rb_ext[5][4].rx_integrity_failed                  = 1;
+  m->ext.pdcp_cpu_pct                                           = 7.5F;
+  m->ext.pdcp_ul_lat_avg_us                                     = 120.0F;
   return m;
 }
 
@@ -99,16 +130,204 @@ TEST(aurora_e3_sm, all_streams_encode_root_and_per_ue_data)
   EXPECT_EQ(ue["ul_phy"]["invalid_uci"]["pucch_f0f1_harq"], 2U);
   EXPECT_FALSE(pd["ues"][1].contains("ul_phy"));
   EXPECT_EQ(pd["ul_phy"]["pucch_rssi"]["nof"], 9U);
+  EXPECT_EQ(ue["sched"]["dl_harq_ack"], 7U);
+  EXPECT_EQ(ue["sched"]["ta_tc"], -12);
+  EXPECT_EQ(ue["sched"]["delay"]["crc"]["nof"], 2U);
+  EXPECT_FLOAT_EQ(ue["sched"]["delay"]["crc"]["max_ms"].get<float>(), 1.5F);
+  EXPECT_EQ(ue["sched"]["dl_harq_dtx"], 2U);
+  EXPECT_FALSE(pd["ues"][1].contains("sched"));
+  ASSERT_EQ(pd["sched"]["latency_hist"].size(), size_t(AURORA_SCHED_LAT_BINS));
+  EXPECT_EQ(pd["sched"]["latency_hist"][9], 3U);
+  EXPECT_EQ(pd["sched"]["failed_allocs"]["uci"], 5U);
+  EXPECT_EQ(pd["sched"]["err_ind"]["total"], 2U);
+  EXPECT_EQ(pd["sched"]["err_ind"]["by_code"]["msg_slot_err"], 2U);
+  EXPECT_EQ(pd["sched"]["err_ind"]["by_msg"]["dl_tti"], 2U);
+  EXPECT_FLOAT_EQ(pd["sched"]["delay"]["sr_to_pusch"]["avg_ms"].get<float>(), 4.25F);
+  EXPECT_EQ(pd["du_high"]["wall"]["nof"], 10U);
+  EXPECT_FLOAT_EQ(pd["du_high"]["wall"]["max_us"].get<float>(), 321.0F);
+  EXPECT_FLOAT_EQ(pd["du_high"]["cpu_pct"].get<float>(), 12.5F);
+  EXPECT_EQ(pd["du_high"]["ul"]["pdus"], 6U);
   ASSERT_EQ(ue["rlc"].size(), 1U);
   EXPECT_EQ(ue["rlc"][0]["rbid"], 4U);
+  EXPECT_EQ(ue["rlc"][0]["tx_sdu_dropped"], 3U);
+  EXPECT_EQ(ue["rlc"][0]["tx_sdu_discarded"], 0U);
+  EXPECT_EQ(ue["rlc"][0]["pull_latency"]["nof"], 2U);
+  EXPECT_EQ(ue["rlc"][0]["pull_latency"]["max_ns"], 9000U);
+  EXPECT_TRUE(ue["rlc"][0].contains("rx_sdu_latency"));
+  ASSERT_EQ(pd["rlc_cell"]["pull_latency"]["hist"].size(), size_t(AURORA_RLC_PULL_LAT_BINS));
+  EXPECT_EQ(pd["rlc_cell"]["pull_latency"]["hist"][7], 2U);
+  EXPECT_EQ(pd["rlc_cell"]["pull_latency"]["nof"], 2U);
+  ASSERT_EQ(pd["ues"][1]["pdcp"].size(), 1U);
+  EXPECT_FLOAT_EQ(pd["ues"][1]["pdcp"][0]["cpu"]["rx_pct"].get<float>(), 2.5F);
+  EXPECT_EQ(pd["ues"][1]["pdcp"][0]["rx_integrity_failed"], 1U);
+  EXPECT_FLOAT_EQ(pd["pdcp_cell"]["cpu_pct"].get<float>(), 7.5F);
+  EXPECT_FLOAT_EQ(pd["pdcp_cell"]["ul_latency"]["avg_us"].get<float>(), 120.0F);
   EXPECT_FALSE(ue.contains("gtp"));
   EXPECT_EQ(pd["ues"][1]["ue_slot"], 5U);
   EXPECT_EQ(pd["ues"][1]["rnti"], 6U);
   EXPECT_EQ(pd["ues"][1]["gtp"].size(), 1U);
   EXPECT_TRUE(pd["threads"].is_array());
   EXPECT_TRUE(pd["handover"]["du"].is_array());
+  EXPECT_EQ(pd["handover"]["ho_du_overflow"], 5U);
   // Serialisable (no invalid UTF-8 from the fixed-size char arrays).
   EXPECT_FALSE(pd.dump().empty());
+}
+
+TEST(aurora_e3_sm, cu_cp_streams_encode_rrc_ngap_cells_ues_and_measurements)
+{
+  auto m      = make_snapshot();
+  m->ran_type = RAN_CU_CP;
+  aurora_metrics_ext& x                 = m->ext;
+  x.rrc.reest_attempts                  = 3;
+  x.rrc.reest_success_without_ue_ctx    = 1;
+  x.rrc.conn_cur                        = 2;
+  x.rrc.conn_mean                       = 1.5F;
+  x.rrc.inactive_max                    = 1;
+  x.ngap_amf_count                      = 1;
+  x.ngap_amf[0].valid                   = 1;
+  x.ngap_amf[0].connected               = 1;
+  x.ngap_amf[0].down_events             = 1;
+  x.ngap_amf[0].pdu_requested_total     = 7;
+  x.ngap_amf[0].pdu_failed              = 1;
+  x.ngap_amf[0].pdu_failed_by_cause[60] = 1;
+  std::snprintf(x.ngap_amf[0].amf_name, sizeof(x.ngap_amf[0].amf_name), "open5gs-amf0");
+  x.cucp_cell_count        = 1;
+  x.cucp_cell[0].valid     = 1;
+  x.cucp_cell[0].gnb_du_id = 411;
+  x.cucp_cell[0].nci       = 0x66c000;
+  x.cucp_cell[0].pci       = 1;
+  x.cucp_cell[0].plmn      = 0x00f110;
+  x.cucp_ue_count          = 2;
+  x.cucp_imeisv_count      = 1;
+  x.cucp_ue[0]             = {1, 0x4601, 1, 411, AURORA_RRC_STATE_CONNECTED, 1, 0, 0, 0x3569000012345U};
+  x.cucp_ue[1]             = {1, 0x4602, 1, 411, AURORA_RRC_STATE_INACTIVE, 0, 0, 1, 0};
+  x.ue_meas[0].valid       = 1;
+  x.ue_meas[0].rnti        = 0x4601;
+  x.ue_meas[0].serving_pci = 1;
+  x.ue_meas[0].nof_reports = 2;
+  x.ue_meas[0].serving     = {-80.0F, -10.5F, 0, 1, AURORA_MEAS_RSRP | AURORA_MEAS_RSRQ, 0};
+  x.ue_meas[0].nof_neigh   = 1;
+  x.ue_meas[0].neigh[0]    = {-85.0F, 0, 12.0F, 2, AURORA_MEAS_RSRP | AURORA_MEAS_SINR, 0};
+
+  e3sm::telemetry_mask mask;
+  for (auto t : {e3sm::telemetry::rrc,
+                 e3sm::telemetry::ngap,
+                 e3sm::telemetry::cucp_cells,
+                 e3sm::telemetry::cucp_ues,
+                 e3sm::telemetry::ue_meas}) {
+    e3sm::add(mask, t);
+  }
+  json pd = e3sm::encode_protocol_data(*m, mask);
+  EXPECT_EQ(pd.size(), 5U);
+
+  EXPECT_EQ(pd["rrc"]["reest_attempts"], 3U);
+  EXPECT_EQ(pd["rrc"]["reest_success_without_ue_ctx"], 1U);
+  EXPECT_EQ(pd["rrc"]["conn_cur"], 2U);
+  EXPECT_FLOAT_EQ(pd["rrc"]["conn_mean"].get<float>(), 1.5F);
+  EXPECT_EQ(pd["rrc"]["inactive_max"], 1U);
+
+  ASSERT_EQ(pd["ngap"]["amfs"].size(), 1U);
+  const json& amf = pd["ngap"]["amfs"][0];
+  EXPECT_EQ(amf["amf_name"], "open5gs-amf0");
+  EXPECT_EQ(amf["connected"], true);
+  EXPECT_EQ(amf["down_events"], 1U);
+  EXPECT_EQ(amf["pdu_sessions"]["requested_total"], 7U);
+  EXPECT_EQ(amf["pdu_sessions"]["failed"], 1U);
+  EXPECT_EQ(amf["pdu_sessions"]["failed_by_cause"], json({{"60", 1}}));
+  EXPECT_TRUE(amf["pdu_sessions"]["failed_by_cause_total"].empty());
+
+  ASSERT_EQ(pd["cucp_cells"].size(), 1U);
+  EXPECT_EQ(pd["cucp_cells"][0]["gnb_du_id"], 411U);
+  EXPECT_EQ(pd["cucp_cells"][0]["nci"], 0x66c000U);
+  EXPECT_EQ(pd["cucp_cells"][0]["pci"], 1U);
+  EXPECT_EQ(pd["cucp_cells"][0]["plmn"], 0x00f110U);
+
+  ASSERT_EQ(pd["cucp_ues"]["ues"].size(), 2U);
+  EXPECT_EQ(pd["cucp_ues"]["active_imeisvs"], 1U);
+  EXPECT_EQ(pd["cucp_ues"]["ues"][0]["rrc_state"], "connected");
+  EXPECT_EQ(pd["cucp_ues"]["ues"][0]["masked_imeisv"], 0x3569000012345U);
+  EXPECT_EQ(pd["cucp_ues"]["ues"][1]["rrc_state"], "inactive");
+  EXPECT_EQ(pd["cucp_ues"]["ues"][1]["cu_cp_ue_index"], 1U);
+  EXPECT_FALSE(pd["cucp_ues"]["ues"][1].contains("masked_imeisv"));
+
+  ASSERT_EQ(pd["ue_meas"].size(), 1U);
+  const json& meas = pd["ue_meas"][0];
+  EXPECT_EQ(meas["rnti"], 0x4601U);
+  EXPECT_EQ(meas["nof_reports"], 2U);
+  EXPECT_FLOAT_EQ(meas["serving"]["rsrp_dbm"].get<float>(), -80.0F);
+  EXPECT_FLOAT_EQ(meas["serving"]["rsrq_db"].get<float>(), -10.5F);
+  EXPECT_FALSE(meas["serving"].contains("sinr_db"));
+  ASSERT_EQ(meas["neighbours"].size(), 1U);
+  EXPECT_EQ(meas["neighbours"][0]["pci"], 2U);
+  EXPECT_FLOAT_EQ(meas["neighbours"][0]["sinr_db"].get<float>(), 12.0F);
+  EXPECT_FALSE(meas["neighbours"][0].contains("rsrq_db"));
+  EXPECT_FALSE(pd.dump().empty());
+}
+
+TEST(aurora_e3_sm, l1_fapi_stream_encodes_valid_sectors)
+{
+  auto                m = make_snapshot();
+  aurora_metrics_ext& x = m->ext;
+  x.l1_fapi_nof_sectors = 2;
+  // Sector 0 never exchanged a FAPI message: skipped.
+  aurora_l1_fapi_sector_t& s                = x.l1_fapi[1];
+  s.valid                                   = 1;
+  s.numerology                              = 1;
+  s.slot_ind                                = 200;
+  s.slot_missed                             = 3;
+  s.slot_jitter_max_ns                      = 4000;
+  s.dl_pdus[AURORA_L1_FAPI_DL_SSB]          = 4;
+  s.ul_pdus[AURORA_L1_FAPI_UL_PUCCH]        = 9;
+  s.tx_data_bytes                           = 5000000000ULL;
+  s.uci_ind[AURORA_L1_FAPI_UCI_PUCCH_F0F1]  = 7;
+  s.rach_ind                                = 1;
+  s.prach_preambles                         = 2;
+  s.prach_pwr                               = {2, -30.0F, -35.0F, -25.0F};
+  s.ul_lag_avg_slots                        = 4.0F;
+  s.err_ind                                 = 1;
+
+  e3sm::telemetry_mask mask;
+  e3sm::add(mask, e3sm::telemetry::l1_fapi);
+  json pd = e3sm::encode_protocol_data(*m, mask);
+  EXPECT_EQ(pd.size(), 1U);
+  ASSERT_EQ(pd["l1_fapi"].size(), 1U);
+  const json& e = pd["l1_fapi"][0];
+  EXPECT_EQ(e["sector"], 1U);
+  EXPECT_EQ(e["numerology"], 1U);
+  EXPECT_EQ(e["slot_ind"], 200U);
+  EXPECT_EQ(e["slot_missed"], 3U);
+  EXPECT_EQ(e["slot_jitter_max_ns"], 4000U);
+  EXPECT_EQ(e["dl_pdus"]["ssb"], 4U);
+  EXPECT_EQ(e["dl_pdus"]["pdsch"], 0U);
+  EXPECT_EQ(e["ul_pdus"]["pucch"], 9U);
+  EXPECT_EQ(e["tx_data_bytes"], 5000000000ULL);
+  EXPECT_EQ(e["uci_ind"]["pucch_f0f1"], 7U);
+  EXPECT_EQ(e["prach_preambles"], 2U);
+  EXPECT_EQ(e["prach_pwr"]["nof"], 2U);
+  EXPECT_FLOAT_EQ(e["prach_pwr"]["max"].get<float>(), -25.0F);
+  EXPECT_FLOAT_EQ(e["ul_lag_avg_slots"].get<float>(), 4.0F);
+  EXPECT_EQ(e["err_ind"], 1U);
+}
+
+TEST(aurora_e3_sm, bufpool_stream_encodes_pool_gauges)
+{
+  auto                m = make_snapshot();
+  aurora_metrics_ext& x = m->ext;
+  x.bufpool_capacity_segments          = 1024;
+  x.bufpool_free_segments_approx       = 900;
+  x.bufpool_central_cache_segments     = 864;
+  x.bufpool_central_cache_min_segments = 512;
+
+  e3sm::telemetry_mask mask;
+  e3sm::add(mask, e3sm::telemetry::bufpool);
+  ASSERT_TRUE(e3sm::is_valid_telemetry_id(34));
+  json pd = e3sm::encode_protocol_data(*m, mask);
+  EXPECT_EQ(pd.size(), 1U);
+  const json& b = pd["bufpool"];
+  EXPECT_EQ(b["capacity"], 1024U);
+  EXPECT_EQ(b["free"], 900U);
+  EXPECT_EQ(b["central"], 864U);
+  EXPECT_EQ(b["central_min"], 512U);
 }
 
 #ifdef AURORA_E3_ENABLED

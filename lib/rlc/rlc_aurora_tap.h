@@ -39,6 +39,27 @@ public:
       aurora::rlc_set(ue_index, rb_index, g, value);
     }
   }
+  /// TX SDU latency: arrival to MAC pull of the last byte.
+  void tx_sdu_latency(uint32_t latency_us) const
+  {
+    if (valid()) {
+      aurora::rlc_tx_sdu_latency(ue_index, rb_index, latency_us);
+    }
+  }
+  /// RX SDU latency: first segment to delivery to PDCP.
+  void rx_sdu_latency(uint32_t latency_us) const
+  {
+    if (valid()) {
+      aurora::rlc_rx_sdu_latency(ue_index, rb_index, latency_us);
+    }
+  }
+  /// Duration of one MAC pull (pull_pdu).
+  void pull_latency(uint32_t latency_ns) const
+  {
+    if (valid()) {
+      aurora::rlc_pull_latency(ue_index, rb_index, latency_ns);
+    }
+  }
   bool valid() const { return rb_index < aurora::max_rbs_per_ue and aurora::is_active(); }
 
   /// TX gauges sampled whenever the buffer state is computed: occupancy, head-of-line delay, ReTx queue depth,

@@ -92,6 +92,7 @@ public:
 
   void add_integrity_failed_pdus(uint32_t num_pdus_)
   {
+    aurora_tap.add(aurora::pdcp_counter::rx_integrity_failed, num_pdus_);
     if (not enabled) {
       return;
     }
@@ -118,6 +119,7 @@ public:
   // Called from the security engine, possibly from many threads.
   void add_crypto_processing_latency(uint32_t crypto_processing_latency)
   {
+    aurora_tap.rx_proc_latency(crypto_processing_latency);
     if (not enabled) {
       return;
     }
@@ -126,6 +128,7 @@ public:
 
   void add_sdu_latency_ns(uint32_t sdu_latency_ns)
   {
+    aurora_tap.rx_sojourn(sdu_latency_ns);
     if (not enabled) {
       return;
     }

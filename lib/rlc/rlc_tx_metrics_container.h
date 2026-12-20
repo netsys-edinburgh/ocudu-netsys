@@ -42,8 +42,9 @@ public:
 
   void metrics_add_lost_sdus(uint32_t num_sdus)
   {
-    // SDU dropped on a full TX queue: counted as a TX SDU discard (OAI txpdu_dd_pkts).
+    // SDU dropped on a full TX queue: counted as a TX SDU discard (OAI txpdu_dd_pkts) and on its own.
     aurora_tap.add(aurora::rlc_counter::txpdu_dd_pkts, num_sdus);
+    aurora_tap.add(aurora::rlc_counter::tx_sdu_dropped, num_sdus);
     if (not enabled) {
       return;
     }
@@ -53,6 +54,7 @@ public:
   void metrics_add_discard(uint32_t num_discarded_sdus)
   {
     aurora_tap.add(aurora::rlc_counter::txpdu_dd_pkts, num_discarded_sdus);
+    aurora_tap.add(aurora::rlc_counter::tx_sdu_discarded, num_discarded_sdus);
     if (not enabled) {
       return;
     }
@@ -61,6 +63,7 @@ public:
 
   void metrics_add_discard_failure(uint32_t num_discard_failures)
   {
+    aurora_tap.add(aurora::rlc_counter::tx_sdu_discard_failures, num_discard_failures);
     if (not enabled) {
       return;
     }
@@ -111,6 +114,9 @@ public:
 
   bool is_enabled() const { return enabled; }
 
+  /// True if the SDU and pull latencies must be measured: RLC metrics or AURORA are on.
+  bool measure_latency() const { return enabled or aurora_tap.valid(); }
+
   void metrics_set_mode(rlc_mode mode)
   {
     aurora_tap.set_mode(mode);
@@ -155,6 +161,7 @@ public:
 
   void metrics_add_sdu_latency_us(uint32_t sdu_latency)
   {
+    aurora_tap.tx_sdu_latency(sdu_latency);
     if (not enabled) {
       return;
     }
@@ -163,6 +170,7 @@ public:
 
   void metrics_add_pdu_latency_ns(uint32_t pdu_latency)
   {
+    aurora_tap.pull_latency(pdu_latency);
     if (not enabled) {
       return;
     }

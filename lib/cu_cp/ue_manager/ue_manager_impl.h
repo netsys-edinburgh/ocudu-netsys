@@ -187,6 +187,17 @@ public:
   // See interface for documentation.
   std::vector<cu_cp_metrics_report::ue_info> handle_ue_metrics_report_request() const override;
 
+  /// \brief Calls \c fn for every UE of the CU-CP.
+  ///
+  /// Unlike handle_ue_metrics_report_request(), it does not depend on the RRC metrics configuration.
+  template <typename Fn>
+  void for_each_ue(Fn&& fn) const
+  {
+    for (const auto& ue : ues) {
+      fn(ue.first, ue.second);
+    }
+  }
+
   /// Returns the UE task scheduler manager.
   ue_task_scheduler_manager& get_task_sched() { return ue_task_scheds; }
 

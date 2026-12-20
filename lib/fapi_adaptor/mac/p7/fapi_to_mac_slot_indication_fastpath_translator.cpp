@@ -3,6 +3,7 @@
 // Portions of this file may implement 3GPP specifications, which may be subject to additional licensing requirements.
 
 #include "fapi_to_mac_slot_indication_fastpath_translator.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/fapi/p7/messages/slot_indication.h"
 #include "ocudu/mac/mac_cell_slot_handler.h"
 #include "ocudu/mac/mac_cell_timing_context.h"
@@ -36,6 +37,8 @@ fapi_to_mac_slot_indication_fastpath_translator::fapi_to_mac_slot_indication_fas
 
 void fapi_to_mac_slot_indication_fastpath_translator::on_slot_indication(const fapi::slot_indication& msg)
 {
+  aurora::on_fapi_slot_indication(sector_id, msg.slot.count(), msg.slot.numerology());
+
   if (OCUDU_UNLIKELY(logger.debug.enabled())) {
     logger.debug("Sector#{}: {}", sector_id, msg);
   }
