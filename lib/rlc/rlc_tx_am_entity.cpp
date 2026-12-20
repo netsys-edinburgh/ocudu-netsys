@@ -50,7 +50,8 @@ rlc_tx_am_entity::rlc_tx_am_entity(gnb_du_id_t                          gnb_du_i
   poll_retransmit_timer(pcell_timer_factory.create_timer()),
   pcell_executor(pcell_executor_),
   ue_executor(ue_executor_),
-  pcap_context(ue_index, rb_id_, config)
+  pcap_context(ue_index, rb_id_, config),
+  stats_ue_index(ue_index)
 {
   metrics_low.metrics_set_mode(rlc_mode::am);
 
@@ -772,6 +773,10 @@ void rlc_tx_am_entity::handle_status_pdu(rlc_am_status_pdu status) noexcept OCUD
       }
       auto ack_latency = std::chrono::duration_cast<std::chrono::milliseconds>(t_start - sdu_info.time_of_departure);
       metrics_low.metrics_add_ack_latency_ms(ack_latency.count());
+      // [netsys] Report SDUs ACKed after at least one reTx. Must be done before the SDU is moved out below.
+      if (sdu_info.retx_count != RETX_COUNT_NOT_STARTED) {
+        report_sdu_outcome(sn, rlc_sdu_result::ack, t_start);
+      }
       // move the PDU's byte_buffer from tx_window into pdu_recycler (if possible) for deletion off the critical path.
       if (!pdu_recycler.add_discarded_pdu(std::move(sdu_info.sdu))) {
         // recycle bin is full and the PDU was deleted on the spot, which may slow down this worker. Warn later.
@@ -1000,8 +1005,37 @@ void rlc_tx_am_entity::check_sn_reached_max_retx(uint32_t sn)
 {
   if (tx_window[sn].retx_count == cfg.max_retx_thresh) {
     logger.log_info("Reached maximum number of RETX. sn={} retx_count={}", sn, tx_window[sn].retx_count);
+    report_sdu_outcome(sn, rlc_sdu_result::max_retx, std::chrono::steady_clock::now()); // [netsys]
     upper_cn.on_max_retx(rb_id);
   }
+}
+
+// [netsys] Per-SDU RLC reTx statistics: number of reTxs and time from the first transmission to the outcome.
+void rlc_tx_am_entity::report_sdu_outcome(uint32_t                              sn,
+                                          rlc_sdu_result                        result,
+                                          std::chrono::steady_clock::time_point t_now)
+{
+  rlc_sdu_dumper* dumper = rlc_sdu_dumper::get();
+  if (dumper == nullptr) {
+    return;
+  }
+
+  const rlc_tx_am_sdu_info& sdu_info = tx_window[sn];
+
+  // retx_count is set to 0 on the first reTx (TS 38.322, Section 5.3.2), so it is one less than the number of reTxs.
+  const uint32_t nof_retxs = sdu_info.retx_count == RETX_COUNT_NOT_STARTED ? 0 : sdu_info.retx_count + 1;
+
+  // Time from the first transmission of the SDU (or of its first segment) until the outcome.
+  const auto t_us = std::chrono::duration_cast<std::chrono::microseconds>(t_now - sdu_info.time_of_departure);
+
+  rlc_sdu_record record  = make_rlc_sdu_record(stats_ue_index, rb_id, rlc_sdu_direction::dl);
+  record.t_us            = static_cast<uint32_t>(t_us.count());
+  record.sn              = sn;
+  record.sdu_len         = static_cast<uint32_t>(sdu_info.sdu.length());
+  record.result          = result;
+  record.nof_retxs       = static_cast<uint8_t>(nof_retxs);
+  record.max_retx_thresh = static_cast<uint8_t>(cfg.max_retx_thresh);
+  dumper->push(record);
 }
 
 void rlc_tx_am_entity::handle_changed_buffer_state()
