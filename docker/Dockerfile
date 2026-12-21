@@ -455,9 +455,13 @@ RUN --mount=type=secret,id=rh_entitlement_cert,target=/etc/pki/entitlement/entit
 #   cap_sys_nice  - SCHED_FIFO on ru_timing / tx-rx threads (DPDK real-time)
 #   cap_ipc_lock  - mlock() on DPDK hugepages
 #   cap_perfmon   - perf_event_open() RAPL energy reader (kernel >= 5.8, opt-in via metricsService.powercap.enabled)
+#   cap_bpf       - AURORA eBPF thread metrics (thread_metrics_backend: ebpf), with cap_perfmon
 #
-# gnb/odu: DPDK real-time + hugepages + powercap metrics
-# ocu/ocucp/ocuup/ru_emulator: SYS_NICE+IPC_LOCK for non-root Kubernetes scheduling
+# gnb/odu: DPDK real-time + hugepages + powercap metrics + AURORA eBPF
+# ocu/ocucp/ocuup: SYS_NICE+IPC_LOCK for non-root Kubernetes scheduling + AURORA eBPF
+# ru_emulator: SYS_NICE+IPC_LOCK
+# A file capability missing from the pod's bounding set makes the exec fail, so pods running these binaries add
+# PERFMON and BPF.
 # When COMPONENT is empty (legacy all-binary build), set caps on all binaries that exist.
 RUN case "${COMPONENT}" in \
       gnb|du) \
@@ -465,14 +469,14 @@ RUN case "${COMPONENT}" in \
         setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/${BIN} && \
         getcap /usr/local/bin/${BIN} ;; \
       ru-emulator) setcap cap_sys_nice,cap_ipc_lock+ep /usr/local/bin/ru_emulator && getcap /usr/local/bin/ru_emulator ;; \
-      cu)    setcap cap_sys_nice,cap_ipc_lock+ep             /usr/local/bin/ocu   && getcap /usr/local/bin/ocu ;; \
+      cu)    setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocu && getcap /usr/local/bin/ocu ;; \
       cu-cp) setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocucp && getcap /usr/local/bin/ocucp ;; \
       cu-up) setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocuup && getcap /usr/local/bin/ocuup ;; \
       *) \
-        for bin in gnb odu ocucp ocuup; do \
+        for bin in gnb odu ocu ocucp ocuup; do \
             test -f /usr/local/bin/${bin} && setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/${bin} || true; \
         done && \
-        for bin in ocu ru_emulator; do \
+        for bin in ru_emulator; do \
             test -f /usr/local/bin/${bin} && setcap cap_sys_nice,cap_ipc_lock+ep /usr/local/bin/${bin} || true; \
         done && \
         for bin in gnb odu ocu ocucp ocuup ru_emulator; do \
@@ -490,7 +494,7 @@ COPY --from=builder-lean /opt/ocudu /usr/local
 
 RUN ldconfig && \
     case "${COMPONENT}" in \
-      cu)    setcap cap_sys_nice,cap_ipc_lock+ep             /usr/local/bin/ocu   && getcap /usr/local/bin/ocu ;; \
+      cu)    setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocu && getcap /usr/local/bin/ocu ;; \
       cu-cp) setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocucp && getcap /usr/local/bin/ocucp ;; \
       cu-up) setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocuup && getcap /usr/local/bin/ocuup ;; \
       *)     echo "Unsupported lean component: ${COMPONENT}" >&2; exit 1 ;; \
