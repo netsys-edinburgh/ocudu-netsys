@@ -48,6 +48,7 @@
 #include <errno.h>
 #include <sys/time.h>
 #include <signal.h>
+#include <time.h>
 
 /* ---------------------------------------------------------------
  * Module state
@@ -58,6 +59,16 @@ static aurora_infra_config_t   g_cfg;
 static pthread_t               g_collector_tid;
 static volatile int            g_running = 0;
 static int                     g_ebpf_active = 0;
+/* Last complete sample, copied out by aurora_infra_snapshot(). */
+static aurora_infra_metrics_t  g_infra_pub;
+/* Guards g_infra_pub and g_sample_requests. */
+static pthread_mutex_t         g_pub_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Signalled by aurora_infra_request_sample() and aurora_infra_shutdown(). */
+static pthread_cond_t          g_request_cv;
+/* Number of aurora_infra_request_sample() calls. */
+static uint64_t                g_sample_requests = 0;
+/* Collector wake-up granularity, ms. */
+static uint32_t                g_tick_ms = 100;
 
 /* ---------------------------------------------------------------
  * Helpers
@@ -79,8 +90,26 @@ static uint32_t resolve_interval(uint32_t category_ms, uint32_t default_ms)
 static int should_poll(uint64_t last_us, uint32_t interval_ms, uint64_t now)
 {
     if (last_us == 0) return 1;  /* First poll */
-    uint64_t elapsed_ms = (now - last_us) / 1000;
-    return elapsed_ms >= interval_ms;
+    /* Half a tick of slack: wake-ups jitter around the interval (requests follow the RAN publications, seen at the
+     * reader's poll granularity), and a strict comparison would skip every wake-up that comes a little early. */
+    uint64_t elapsed_us = now - last_us;
+    return elapsed_us + (uint64_t)g_tick_ms * 500u >= (uint64_t)interval_ms * 1000u;
+}
+
+/* Adds ms milliseconds to a CLOCK_MONOTONIC time. */
+static void timespec_add_ms(struct timespec *t, uint32_t ms)
+{
+    t->tv_sec += ms / 1000u;
+    t->tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (t->tv_nsec >= 1000000000L) {
+        t->tv_sec++;
+        t->tv_nsec -= 1000000000L;
+    }
+}
+
+static int timespec_before(const struct timespec *a, const struct timespec *b)
+{
+    return a->tv_sec < b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
 }
 
 /* ---------------------------------------------------------------
@@ -266,6 +295,16 @@ static void *infra_collector_thread(void *arg)
            resolve_interval(g_cfg.intervals.gpu_interval_ms,     g_cfg.infra_interval_ms),
            resolve_interval(g_cfg.container_interval_ms,         g_cfg.infra_interval_ms));
 
+    /* Without sample requests the collector wakes on a fixed CLOCK_MONOTONIC schedule, so collection time does not
+     * stretch the period. Once requests arrive (one per reader row), each one starts a collection and the timer only
+     * covers a stalled requester, at twice the tick. */
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    pthread_mutex_lock(&g_pub_lock);
+    uint64_t seen_requests = g_sample_requests;
+    pthread_mutex_unlock(&g_pub_lock);
+    int requested = 0;
+
     while (g_running) {
         uint64_t now = now_us();
 
@@ -288,8 +327,27 @@ static void *infra_collector_thread(void *arg)
         /* Update global timestamp */
         g_infra->timestamp_us = now;
 
-        /* Sleep for one tick */
-        usleep(tick_ms * 1000);
+        pthread_mutex_lock(&g_pub_lock);
+        memcpy(&g_infra_pub, g_infra, sizeof(g_infra_pub));
+
+        struct timespec mono_now;
+        clock_gettime(CLOCK_MONOTONIC, &mono_now);
+        if (requested) {
+            next = mono_now;
+            timespec_add_ms(&next, 2u * tick_ms);
+        } else {
+            timespec_add_ms(&next, tick_ms);
+            if (timespec_before(&next, &mono_now))
+                next = mono_now;
+        }
+        while (g_running && g_sample_requests == seen_requests) {
+            if (pthread_cond_timedwait(&g_request_cv, &g_pub_lock, &next) == ETIMEDOUT)
+                break;
+        }
+        if (g_sample_requests != seen_requests)
+            requested = 1;
+        seen_requests = g_sample_requests;
+        pthread_mutex_unlock(&g_pub_lock);
     }
 
     printf("AURORA_INFRA: Collector thread exiting\n");
@@ -397,6 +455,15 @@ int aurora_infra_init(const aurora_infra_config_t *cfg)
     aurora_infra_power_init(&g_cfg);
     aurora_infra_ethtool_init(&g_cfg, NULL);
 
+    g_tick_ms = compute_tick_ms();
+    memset(&g_infra_pub, 0, sizeof(g_infra_pub));
+    g_sample_requests = 0;
+    pthread_condattr_t cv_attr;
+    pthread_condattr_init(&cv_attr);
+    pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_request_cv, &cv_attr);
+    pthread_condattr_destroy(&cv_attr);
+
     /* Start collector thread */
     g_running = 1;
     if (pthread_create(&g_collector_tid, NULL, infra_collector_thread, NULL) != 0) {
@@ -418,7 +485,10 @@ void aurora_infra_shutdown(void)
     if (!g_running) return;
 
     printf("AURORA_INFRA: Shutting down...\n");
+    pthread_mutex_lock(&g_pub_lock);
     g_running = 0;
+    pthread_cond_broadcast(&g_request_cv);
+    pthread_mutex_unlock(&g_pub_lock);
 
     /* Give collector thread time to exit */
     usleep(200000);  /* 200ms */
@@ -440,4 +510,22 @@ aurora_infra_metrics_t *aurora_infra_get_metrics(void)
     /* Collector and export path share this process; hand back the store
      * directly. NULL until aurora_infra_init() has started collection. */
     return g_infra;
+}
+
+void aurora_infra_request_sample(void)
+{
+    pthread_mutex_lock(&g_pub_lock);
+    g_sample_requests++;
+    pthread_cond_signal(&g_request_cv);
+    pthread_mutex_unlock(&g_pub_lock);
+}
+
+int aurora_infra_snapshot(aurora_infra_metrics_t *out)
+{
+    if (!out || !g_running)
+        return -1;
+    pthread_mutex_lock(&g_pub_lock);
+    memcpy(out, &g_infra_pub, sizeof(*out));
+    pthread_mutex_unlock(&g_pub_lock);
+    return 0;
 }

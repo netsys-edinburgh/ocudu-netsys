@@ -559,6 +559,18 @@ void aurora_infra_shutdown(void);
  */
 aurora_infra_metrics_t *aurora_infra_get_metrics(void);
 
+/**
+ * aurora_infra_request_sample — starts a collection now.
+ * Categories that are not due by their interval (with half a tick of slack) are skipped.
+ */
+void aurora_infra_request_sample(void);
+
+/**
+ * aurora_infra_snapshot — copies the last complete sample.
+ * Returns 0 on success, -1 if collection is not running.
+ */
+int aurora_infra_snapshot(aurora_infra_metrics_t *out);
+
 /* ---------------------------------------------------------------
  * Procfs/sysfs backend API (always available)
  * --------------------------------------------------------------- */

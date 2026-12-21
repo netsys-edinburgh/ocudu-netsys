@@ -491,6 +491,9 @@ typedef struct {
     /* Aerial L1 scrape taken with this sample (only with --aerial-metrics-url); empty fields unless aerial_fresh. */
     aurora_aerial_values_t aerial;
     int                    aerial_fresh;
+
+    /* Infra sample taken with this row (only when g_infra_metrics is set). */
+    aurora_infra_metrics_t infra;
 } snapshot_t;
 
 /* =========================================================
@@ -1646,7 +1649,7 @@ static void write_platform_csv_header(FILE *fp)
             fprintf(fp, ",infra_fh%d_%s", i, k_fh_cols[k]);
 }
 
-static void write_platform_csv_row(FILE *fp, const ext_snap_t *e)
+static void write_platform_csv_row(FILE *fp, const ext_snap_t *e, const aurora_infra_metrics_t *im)
 {
     double used_pct = e->bufpool_capacity ? 100.0 * (1.0 - (double)e->bufpool_free / (double)e->bufpool_capacity)
                                           : 0.0;
@@ -1655,7 +1658,7 @@ static void write_platform_csv_row(FILE *fp, const ext_snap_t *e)
             (unsigned long)e->bufpool_central, (unsigned long)e->bufpool_central_min, used_pct);
     if (!g_infra_metrics)
         return;
-    const aurora_host_metrics_t *h = &g_infra_metrics->host;
+    const aurora_host_metrics_t *h = &im->host;
 
     fprintf(fp, ",%u,%u", h->power.node_power_mw, h->power.source);
     for (uint32_t i = 0; i < CSV_HOST_PWR_COLS; i++)
@@ -2262,7 +2265,7 @@ static void write_csv_row(FILE *fp, const snapshot_t *s)
 
     /* Group 18 — Infrastructure metrics */
     if (g_infra_metrics) {
-        const aurora_infra_metrics_t *im = g_infra_metrics;
+        const aurora_infra_metrics_t *im = &s->infra;
         const aurora_container_metrics_t *c = &im->container;
         const aurora_host_metrics_t *h = &im->host;
 
@@ -2366,7 +2369,7 @@ static void write_csv_row(FILE *fp, const snapshot_t *s)
     write_rlc_pdcp_csv_row(fp, &g, &s->ext, s->kpm);
     write_cucp_csv_row(fp, &g, &s->ext);
     write_l1_fapi_csv_row(fp, &g, &s->ext);
-    write_platform_csv_row(fp, &s->ext);
+    write_platform_csv_row(fp, &s->ext, &s->infra);
     write_v9_csv_row(fp, &g, &s->ext);
     aurora_aerial_csv_row(fp, s->aerial_fresh ? &s->aerial : NULL);
     char label[128];
@@ -3242,10 +3245,15 @@ int main(int argc, char **argv)
         }
 
         fill_snapshot_consistent(&batch[batch_count], metrics);
+        if (g_infra_metrics) {
+            const aurora_infra_metrics_t *im = &batch[batch_count].infra;
+            aurora_infra_snapshot(&batch[batch_count].infra);
+            /* The collection runs while this row is written, so the next row gets a sample taken after this one. */
+            aurora_infra_request_sample();
+            if (aurora_aerial_enabled())
+                aurora_aerial_set_infra_gpu_power(im->gpu.num_gpus > 0 ? (double)im->gpu.gpus[0].power_draw_mw : -1.0);
+        }
         if (aurora_aerial_enabled()) {
-            if (g_infra_metrics)
-                aurora_aerial_set_infra_gpu_power(
-                    g_infra_metrics->gpu.num_gpus > 0 ? (double)g_infra_metrics->gpu.gpus[0].power_draw_mw : -1.0);
             batch[batch_count].aerial_fresh = aurora_aerial_take(&batch[batch_count].aerial);
         } else {
             batch[batch_count].aerial_fresh = 0;
