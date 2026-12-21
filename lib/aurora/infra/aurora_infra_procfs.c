@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <pthread.h>
 
 /* ---------------------------------------------------------------
  * Helpers
@@ -95,6 +96,85 @@ static void parse_psi_line(const char *line, float *avg10, float *avg60, float *
     if ((p = strstr(line, "avg10=")))  *avg10  = strtof(p + 6, NULL);
     if ((p = strstr(line, "avg60=")))  *avg60  = strtof(p + 6, NULL);
     if ((p = strstr(line, "avg300="))) *avg300 = strtof(p + 7, NULL);
+}
+
+/* ---------------------------------------------------------------
+ * Host PSI
+ *
+ * A read of /proc/pressure/<resource> waits for the kernel's PSI averaging work on the same lock, and a host whose
+ * cores run SCHED_FIFO threads can starve that work for seconds (seen on a GH200 L1 host: 8-17 s for
+ * /proc/pressure/cpu). A dedicated thread reads the three files and the collector copies its last values, so a
+ * blocked read delays only PSI. The kernel recomputes the averages every 2 s, so the thread reads at that rate.
+ * --------------------------------------------------------------- */
+
+/// PSI averages of one resource.
+typedef struct {
+    float some10, some60, some300;
+    float full10, full60, full300;
+} psi_avgs_t;
+
+static struct {
+    /// Guards cpu, mem and io.
+    pthread_mutex_t lock;
+    psi_avgs_t      cpu, mem, io;
+    /// Host /proc prefix, copied at start.
+    char            prefix[AURORA_INFRA_PATH_LEN];
+} g_psi = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static pthread_once_t g_psi_once = PTHREAD_ONCE_INIT;
+
+static void read_psi_file(const char *prefix, const char *suffix, psi_avgs_t *out)
+{
+    char path[512], buf[512];
+    build_path(path, sizeof(path), prefix, suffix);
+    if (read_file(path, buf, sizeof(buf)) < 0)
+        return;
+    psi_avgs_t v = {0};
+    char *line = buf;
+    while (line && *line) {
+        if (strncmp(line, "some ", 5) == 0)
+            parse_psi_line(line, &v.some10, &v.some60, &v.some300);
+        else if (strncmp(line, "full ", 5) == 0)
+            parse_psi_line(line, &v.full10, &v.full60, &v.full300);
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    pthread_mutex_lock(&g_psi.lock);
+    *out = v;
+    pthread_mutex_unlock(&g_psi.lock);
+}
+
+static void *psi_reader_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        read_psi_file(g_psi.prefix, "/proc/pressure/cpu", &g_psi.cpu);
+        read_psi_file(g_psi.prefix, "/proc/pressure/memory", &g_psi.mem);
+        read_psi_file(g_psi.prefix, "/proc/pressure/io", &g_psi.io);
+        sleep(2);
+    }
+    return NULL;
+}
+
+static void psi_reader_start(void)
+{
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, psi_reader_thread, NULL) == 0)
+        pthread_detach(tid);
+    else
+        fprintf(stderr, "AURORA_INFRA: PSI reader thread: %s\n", strerror(errno));
+}
+
+/* Starts the PSI thread on first use and returns its last values of one resource. */
+static psi_avgs_t host_psi(const aurora_infra_config_t *cfg, const psi_avgs_t *which)
+{
+    if (g_psi.prefix[0] == '\0')
+        snprintf(g_psi.prefix, sizeof(g_psi.prefix), "%s", cfg->host_proc_prefix);
+    pthread_once(&g_psi_once, psi_reader_start);
+    pthread_mutex_lock(&g_psi.lock);
+    psi_avgs_t v = *which;
+    pthread_mutex_unlock(&g_psi.lock);
+    return v;
 }
 
 /* ---------------------------------------------------------------
@@ -765,16 +845,11 @@ int aurora_infra_procfs_collect_host_cpu(const aurora_infra_config_t *cfg,
     }
 
     /* CPU PSI */
-    build_path(path, sizeof(path), cfg->host_proc_prefix, "/proc/pressure/cpu");
-    if (read_file(path, buf, sizeof(buf)) >= 0) {
-        char *line = buf;
-        while (line && *line) {
-            if (strncmp(line, "some ", 5) == 0)
-                parse_psi_line(line, &out->cpu_psi_some_avg10,
-                               &out->cpu_psi_some_avg60, &out->cpu_psi_some_avg300);
-            line = strchr(line, '\n');
-            if (line) line++;
-        }
+    {
+        psi_avgs_t v = host_psi(cfg, &g_psi.cpu);
+        out->cpu_psi_some_avg10  = v.some10;
+        out->cpu_psi_some_avg60  = v.some60;
+        out->cpu_psi_some_avg300 = v.some300;
     }
 
     /* Softirqs. /proc/softirqs has one column per logical CPU, ~11 softirq
@@ -864,19 +939,14 @@ int aurora_infra_procfs_collect_host_mem(const aurora_infra_config_t *cfg,
     }
 
     /* Memory PSI */
-    build_path(path, sizeof(path), cfg->host_proc_prefix, "/proc/pressure/memory");
-    if (read_file(path, buf, sizeof(buf)) >= 0) {
-        char *line = buf;
-        while (line && *line) {
-            if (strncmp(line, "some ", 5) == 0)
-                parse_psi_line(line, &out->mem_psi_some_avg10,
-                               &out->mem_psi_some_avg60, &out->mem_psi_some_avg300);
-            else if (strncmp(line, "full ", 5) == 0)
-                parse_psi_line(line, &out->mem_psi_full_avg10,
-                               &out->mem_psi_full_avg60, &out->mem_psi_full_avg300);
-            line = strchr(line, '\n');
-            if (line) line++;
-        }
+    {
+        psi_avgs_t v = host_psi(cfg, &g_psi.mem);
+        out->mem_psi_some_avg10  = v.some10;
+        out->mem_psi_some_avg60  = v.some60;
+        out->mem_psi_some_avg300 = v.some300;
+        out->mem_psi_full_avg10  = v.full10;
+        out->mem_psi_full_avg60  = v.full60;
+        out->mem_psi_full_avg300 = v.full300;
     }
 
     return 0;
@@ -950,19 +1020,14 @@ int aurora_infra_procfs_collect_host_disk(const aurora_infra_config_t *cfg,
     }
 
     /* I/O PSI */
-    build_path(path, sizeof(path), cfg->host_proc_prefix, "/proc/pressure/io");
-    if (read_file(path, buf, sizeof(buf)) >= 0) {
-        char *line = buf;
-        while (line && *line) {
-            if (strncmp(line, "some ", 5) == 0)
-                parse_psi_line(line, &out->io_psi_some_avg10,
-                               &out->io_psi_some_avg60, &out->io_psi_some_avg300);
-            else if (strncmp(line, "full ", 5) == 0)
-                parse_psi_line(line, &out->io_psi_full_avg10,
-                               &out->io_psi_full_avg60, &out->io_psi_full_avg300);
-            line = strchr(line, '\n');
-            if (line) line++;
-        }
+    {
+        psi_avgs_t v = host_psi(cfg, &g_psi.io);
+        out->io_psi_some_avg10  = v.some10;
+        out->io_psi_some_avg60  = v.some60;
+        out->io_psi_some_avg300 = v.some300;
+        out->io_psi_full_avg10  = v.full10;
+        out->io_psi_full_avg60  = v.full60;
+        out->io_psi_full_avg300 = v.full300;
     }
 
     return 0;
