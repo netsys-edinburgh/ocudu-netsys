@@ -92,6 +92,9 @@ docker compose -f docker-compose.yml -f aurora_reader/docker-compose.aurora.yml 
 The entrypoint (`aurora-sidecar`) builds the `aurora_reader` command line from environment variables:
 - `AURORA_CONFIG`, `AURORA_SHM_KEY`, `AURORA_RAN_TYPE`, `AURORA_INTERVAL_MS`, `AURORA_SAMPLES`, `AURORA_OUTPUT`;
 - `AURORA_INFRA`, `AURORA_INFRA_BACKEND`, `AURORA_INFRA_CONTAINER`, `AURORA_INFRA_INTERVAL`, `AURORA_HOST_PREFIX`;
+- `AURORA_INFRA_GPU` (`yes`: NVIDIA GPU metrics through `nvidia-smi`, needs `AURORA_INFRA=yes` and the NVIDIA
+  runtime with `NVIDIA_DRIVER_CAPABILITIES` including `utility`);
+- `AURORA_AERIAL_URL` and `AURORA_AERIAL_CELLS` (Aerial L1 Prometheus scrape, see [Aerial L1 scrape](#aerial-l1-scrape));
 - `AURORA_INFRA_NICS` and `AURORA_INFRA_NIC_FILTER`, read by `aurora_reader` itself (see [Platform metrics](#platform-metrics));
 - `AURORA_WAIT_S`.
 

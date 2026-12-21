@@ -13,6 +13,10 @@
 #   AURORA_INFRA_CONTAINER RAN container name; empty = auto by RAN type    (default empty)
 #   AURORA_INFRA_INTERVAL  infra poll interval, ms                         (default 1000)
 #   AURORA_HOST_PREFIX     where the host /proc and /sys are mounted       (default /host)
+#   AURORA_INFRA_GPU       yes|no NVIDIA GPU metrics via nvidia-smi (needs AURORA_INFRA yes)   (default no)
+#   AURORA_AERIAL_URL      Aerial L1 Prometheus endpoint to scrape, http://host:port/path; empty = off
+#                                                                          (default empty)
+#   AURORA_AERIAL_CELLS    Aerial 'cell' labels to keep, comma-separated   (default: aurora_reader's, "1")
 #   AURORA_WAIT_S          seconds to wait for the RAN segment, 0 = forever (default 0)
 # Read by aurora_reader itself (passed through the environment):
 #   AURORA_OUTPUT_MODE     csv|influx|both                                 (default csv)
@@ -40,6 +44,11 @@ if [ "${AURORA_INFRA:-yes}" = "yes" ]; then
         --infra-host-proc "${AURORA_HOST_PREFIX:-/host}" \
         --infra-host-sys "${AURORA_HOST_PREFIX:-/host}"
     [ -n "${AURORA_INFRA_CONTAINER:-}" ] && set -- "$@" --infra-container "${AURORA_INFRA_CONTAINER}"
+    [ "${AURORA_INFRA_GPU:-no}" = "yes" ] && set -- "$@" --infra-gpu yes
+fi
+if [ -n "${AURORA_AERIAL_URL:-}" ]; then
+    set -- "$@" --aerial-metrics-url "${AURORA_AERIAL_URL}"
+    [ -n "${AURORA_AERIAL_CELLS:-}" ] && set -- "$@" --aerial-cells "${AURORA_AERIAL_CELLS}"
 fi
 
 # Wait until the RAN process has created its AURORA segment (it may start after the sidecar).

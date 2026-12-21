@@ -29,7 +29,11 @@ COPY lib/aurora/           /src/lib/aurora/
 COPY utils/aurora_reader/  /src/utils/aurora_reader/
 COPY docker/aurora_reader/ /src/docker/aurora_reader/
 
-RUN cmake -S /src/docker/aurora_reader -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/aurora \
+# The BPF programs are compiled for x86 (-D__TARGET_ARCH_x86, x86 vmlinux.h): other architectures use procfs only.
+ARG TARGETARCH
+RUN case "${TARGETARCH:-amd64}" in amd64) ebpf=ON ;; *) ebpf=OFF ;; esac \
+    && cmake -S /src/docker/aurora_reader -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/aurora \
+       -DENABLE_AURORA_EBPF="${ebpf}" \
     && cmake --build /build -j"$(nproc)" \
     && cmake --install /build \
     && strip /opt/aurora/bin/aurora_reader
