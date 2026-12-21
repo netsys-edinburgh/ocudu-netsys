@@ -94,7 +94,8 @@ The entrypoint (`aurora-sidecar`) builds the `aurora_reader` command line from e
 - `AURORA_INFRA`, `AURORA_INFRA_BACKEND`, `AURORA_INFRA_CONTAINER`, `AURORA_INFRA_INTERVAL`, `AURORA_HOST_PREFIX`;
 - `AURORA_INFRA_GPU` (`yes`: NVIDIA GPU metrics through `nvidia-smi`, needs `AURORA_INFRA=yes` and the NVIDIA
   runtime with `NVIDIA_DRIVER_CAPABILITIES` including `utility`);
-- `AURORA_AERIAL_URL` and `AURORA_AERIAL_CELLS` (Aerial L1 Prometheus scrape, see [Aerial L1 scrape](#aerial-l1-scrape));
+- `AURORA_AERIAL_URL`, `AURORA_AERIAL_CELLS`, `AURORA_AERIAL_INTERVAL` and `AURORA_AERIAL_TIMEOUT` (Aerial L1
+  Prometheus scrape, see [Aerial L1 scrape](#aerial-l1-scrape));
 - `AURORA_INFRA_NICS` and `AURORA_INFRA_NIC_FILTER`, read by `aurora_reader` itself (see [Platform metrics](#platform-metrics));
 - `AURORA_WAIT_S`.
 
@@ -470,8 +471,8 @@ empty `aerial_*` fields. The reader needs the L1's network namespace (same pod o
 |--------|-------------|---------|
 | `--aerial-metrics-url <url>` | `AURORA_AERIAL_METRICS_URL` | off |
 | `--aerial-cells <L>,...` | `AURORA_AERIAL_CELLS` | `1` (Aerial `cell` label values, at most 8, `[A-Za-z0-9]`) |
-| `--aerial-interval <ms>` | | 1000 |
-| `--aerial-timeout <ms>` | | 300 |
+| `--aerial-interval <ms>` | `AURORA_AERIAL_INTERVAL` (sidecar) | 1000 |
+| `--aerial-timeout <ms>` | `AURORA_AERIAL_TIMEOUT` (sidecar) | 300 |
 
 The columns are appended before `anomaly_label`, node columns first, then one block per cell of `--aerial-cells`:
 

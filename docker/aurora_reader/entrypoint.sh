@@ -17,6 +17,8 @@
 #   AURORA_AERIAL_URL      Aerial L1 Prometheus endpoint to scrape, http://host:port/path; empty = off
 #                                                                          (default empty)
 #   AURORA_AERIAL_CELLS    Aerial 'cell' labels to keep, comma-separated   (default: aurora_reader's, "1")
+#   AURORA_AERIAL_INTERVAL Aerial scrape interval, ms                      (default: aurora_reader's, 1000)
+#   AURORA_AERIAL_TIMEOUT  Aerial scrape timeout, ms                       (default: aurora_reader's, 300)
 #   AURORA_WAIT_S          seconds to wait for the RAN segment, 0 = forever (default 0)
 # Read by aurora_reader itself (passed through the environment):
 #   AURORA_OUTPUT_MODE     csv|influx|both                                 (default csv)
@@ -49,6 +51,8 @@ fi
 if [ -n "${AURORA_AERIAL_URL:-}" ]; then
     set -- "$@" --aerial-metrics-url "${AURORA_AERIAL_URL}"
     [ -n "${AURORA_AERIAL_CELLS:-}" ] && set -- "$@" --aerial-cells "${AURORA_AERIAL_CELLS}"
+    [ -n "${AURORA_AERIAL_INTERVAL:-}" ] && set -- "$@" --aerial-interval "${AURORA_AERIAL_INTERVAL}"
+    [ -n "${AURORA_AERIAL_TIMEOUT:-}" ] && set -- "$@" --aerial-timeout "${AURORA_AERIAL_TIMEOUT}"
 fi
 
 # Wait until the RAN process has created its AURORA segment (it may start after the sidecar).
