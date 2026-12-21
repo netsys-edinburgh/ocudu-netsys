@@ -74,10 +74,21 @@ int aurora_infra_ebpf_init(const aurora_infra_config_t *cfg)
     libbpf_set_print(libbpf_silent);
     bump_memlock();
 
-    g_skel = aurora_infra_ebpf_bpf__open_and_load();
+    g_skel = aurora_infra_ebpf_bpf__open();
     if (!g_skel) {
-        fprintf(stderr, "AURORA_INFRA_EBPF: skeleton open/load failed: %s\n",
+        fprintf(stderr, "AURORA_INFRA_EBPF: skeleton open failed: %s\n",
                 strerror(errno));
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    /* The exceptions/page_fault_user tracepoint only exists on x86. Attach it after the mandatory programs, so that
+     * other kernels still get the eBPF backend, without user page-fault counts. */
+    bpf_program__set_autoattach(g_skel->progs.aurora_infra_page_fault_user, false);
+    if (aurora_infra_ebpf_bpf__load(g_skel) != 0) {
+        fprintf(stderr, "AURORA_INFRA_EBPF: skeleton load failed: %s\n",
+                strerror(errno));
+        aurora_infra_ebpf_bpf__destroy(g_skel);
+        g_skel = NULL;
         pthread_mutex_unlock(&g_lock);
         return -1;
     }
@@ -90,6 +101,10 @@ int aurora_infra_ebpf_init(const aurora_infra_config_t *cfg)
         pthread_mutex_unlock(&g_lock);
         return -1;
     }
+    /* The skeleton stores the link, so destroy() detaches it. */
+    g_skel->links.aurora_infra_page_fault_user = bpf_program__attach(g_skel->progs.aurora_infra_page_fault_user);
+    if (!g_skel->links.aurora_infra_page_fault_user)
+        fprintf(stderr, "AURORA_INFRA_EBPF: no exceptions/page_fault_user tracepoint, container pgfault_user from procfs\n");
 
     /* Compute + push target cgroup id. */
     g_target_cgid = compute_cgroup_id(cfg->cgroup_path);
@@ -174,6 +189,8 @@ int aurora_infra_ebpf_collect_container_cpu(aurora_container_cpu_t *out)
 int aurora_infra_ebpf_collect_container_mem(aurora_container_mem_t *out)
 {
     if (!g_active || !out) return -1;
+    /* Without the page_fault_user tracepoint the procfs value stays. */
+    if (!g_skel->links.aurora_infra_page_fault_user) return 0;
     int fd = bpf_map__fd(g_skel->maps.cg_stats);
     if (fd < 0) return -1;
     struct aurora_infra_cg_stats cur = {0};

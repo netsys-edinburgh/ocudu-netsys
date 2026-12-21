@@ -47,6 +47,7 @@ aurora_reader [app_config.yml] [--shm-key HEX] [--ran-type gnb|du|cu|cu_cp|cu_up
               [--output FILE.csv] [--samples N] [--once] [--csv-ho-dus N] [--csv-cucp-cells N]
               [--ue-output FILE.csv] [--rb-output FILE.csv]
               [--infra-enabled yes --infra-backend auto|procfs|ebpf --infra-container NAME
+               --infra-pod-uid UID --infra-proc-name COMM
                --infra-host-proc /host --infra-host-sys /host --infra-nics IF|BDF,... --infra-nic-filter P,...]
 ```
 
@@ -92,6 +93,9 @@ docker compose -f docker-compose.yml -f aurora_reader/docker-compose.aurora.yml 
 The entrypoint (`aurora-sidecar`) builds the `aurora_reader` command line from environment variables:
 - `AURORA_CONFIG`, `AURORA_SHM_KEY`, `AURORA_RAN_TYPE`, `AURORA_INTERVAL_MS`, `AURORA_SAMPLES`, `AURORA_OUTPUT`;
 - `AURORA_INFRA`, `AURORA_INFRA_BACKEND`, `AURORA_INFRA_CONTAINER`, `AURORA_INFRA_INTERVAL`, `AURORA_HOST_PREFIX`;
+- `AURORA_INFRA_POD_UID` and `AURORA_INFRA_PROC_NAME` (Kubernetes: the RAN container is the one in the pod's cgroup
+  whose process has this name, e.g. `odu` or `ocu`; set the UID from the downward API `metadata.uid`). The pod
+  cgroup is found under `<AURORA_HOST_PREFIX>/sys/fs/cgroup` for both the cgroupfs and the systemd cgroup driver;
 - `AURORA_INFRA_GPU` (`yes`: NVIDIA GPU metrics through `nvidia-smi`, needs `AURORA_INFRA=yes` and the NVIDIA
   runtime with `NVIDIA_DRIVER_CAPABILITIES` including `utility`);
 - `AURORA_AERIAL_URL`, `AURORA_AERIAL_CELLS`, `AURORA_AERIAL_INTERVAL` and `AURORA_AERIAL_TIMEOUT` (Aerial L1
@@ -840,6 +844,10 @@ They are injected on the data path. In OAI, the MAC/RLC/PDCP hooks ran in the ~1
 - The framework is always built and stays inactive until `aurora.enable: true`.
 - The eBPF backends are compiled when libbpf >= 1.0, clang and bpftool are found, unless
   `-DENABLE_AURORA_EBPF=OFF` is set.
+- The BPF programs target the build architecture, x86-64 or arm64. `lib/aurora/bpf/<arch>/vmlinux.h` holds the kernel
+  types (`bpftool btf dump file /sys/kernel/btf/vmlinux format c` on a host of that architecture). Tracepoints that
+  only x86 has (`exceptions/page_fault_user`, `irq_vectors/*`) are optional: on arm64 the container page faults come
+  from procfs and the thread metrics count no system interrupt vectors.
 - **libbpf >= 1.0 is required.** Kernels >= 6.0 publish `BTF_KIND_ENUM64` in `/sys/kernel/btf/vmlinux`, which older
   libbpf cannot parse. Loading then fails at runtime with `failed to find valid kernel BTF`.
 - Ubuntu 22.04 ships libbpf 0.5. Build a newer one locally and point CMake at it:
@@ -853,7 +861,7 @@ They are injected on the data path. In OAI, the MAC/RLC/PDCP hooks ran in the ~1
   ```
 
 - Running the eBPF backends needs root, or `CAP_BPF` + `CAP_PERFMON` (plus `CAP_SYS_ADMIN` for the infra cgroup
-  lookup).
+  lookup), and tracefs at `/sys/kernel/tracing` (in a container, mount the host's).
 - Docker images built from `docker/Dockerfile` install the eBPF build and runtime dependencies on Debian and Ubuntu
   (`docker/scripts/install_aurora_ebpf_dependencies.sh`) and give the RAN binaries the `cap_bpf` and `cap_perfmon`
   file capabilities. The container must allow both, e.g. `privileged: true` or `cap_add: [BPF, PERFMON]`, otherwise

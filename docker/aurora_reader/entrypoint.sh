@@ -11,6 +11,8 @@
 #   AURORA_INFRA           yes|no host/container metrics                   (default yes)
 #   AURORA_INFRA_BACKEND   auto|ebpf|procfs                                (default auto)
 #   AURORA_INFRA_CONTAINER RAN container name; empty = auto by RAN type    (default empty)
+#   AURORA_INFRA_POD_UID   Kubernetes pod UID: find the RAN container in the pod's cgroup (default empty = docker)
+#   AURORA_INFRA_PROC_NAME RAN process name in that pod, e.g. odu, ocu, gnb (needs AURORA_INFRA_POD_UID)
 #   AURORA_INFRA_INTERVAL  infra poll interval, ms                         (default 1000)
 #   AURORA_HOST_PREFIX     where the host /proc and /sys are mounted       (default /host)
 #   AURORA_INFRA_GPU       yes|no NVIDIA GPU metrics via nvidia-smi (needs AURORA_INFRA yes)   (default no)
@@ -46,6 +48,8 @@ if [ "${AURORA_INFRA:-yes}" = "yes" ]; then
         --infra-host-proc "${AURORA_HOST_PREFIX:-/host}" \
         --infra-host-sys "${AURORA_HOST_PREFIX:-/host}"
     [ -n "${AURORA_INFRA_CONTAINER:-}" ] && set -- "$@" --infra-container "${AURORA_INFRA_CONTAINER}"
+    [ -n "${AURORA_INFRA_POD_UID:-}" ] && set -- "$@" --infra-pod-uid "${AURORA_INFRA_POD_UID}"
+    [ -n "${AURORA_INFRA_PROC_NAME:-}" ] && set -- "$@" --infra-proc-name "${AURORA_INFRA_PROC_NAME}"
     [ "${AURORA_INFRA_GPU:-no}" = "yes" ] && set -- "$@" --infra-gpu yes
 fi
 if [ -n "${AURORA_AERIAL_URL:-}" ]; then

@@ -124,6 +124,13 @@ typedef struct {
      * 0 = auto-discover. */
     pid_t target_pid;
 
+    /* Kubernetes pod UID (downward API metadata.uid). When set, the target container is found in the pod's cgroup
+     * under <host_sys_prefix>/sys/fs/cgroup instead of through docker. Empty = docker discovery. */
+    char pod_uid[64];
+
+    /* Process name (/proc/<pid>/comm) of the RAN process that identifies the target container in the pod. */
+    char proc_name[16];
+
     /* Fronthaul NICs read with ethtool -S (ETHTOOL_GSTATS): comma-separated
      * interface names or PCI BDFs (0000:01:00.0), at most
      * AURORA_INFRA_MAX_ETHTOOL_NICS. Empty = ethtool collection off. */
@@ -655,6 +662,13 @@ void aurora_infra_ethtool_shutdown(void);
  * Returns 0 on success, -1 if not found.
  */
 int aurora_infra_discover_container(aurora_infra_config_t *cfg);
+
+/**
+ * aurora_infra_discover_pod_container — finds the container of cfg->pod_uid whose process is named cfg->proc_name.
+ * Populates cfg->cgroup_path, cfg->target_pid and cfg->container_name (the container ID).
+ * Returns 0 on success, -1 if not found.
+ */
+int aurora_infra_discover_pod_container(aurora_infra_config_t *cfg);
 
 /**
  * aurora_infra_auto_select_container — pick container name from ran_type.

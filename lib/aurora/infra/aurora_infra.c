@@ -383,7 +383,14 @@ int aurora_infra_init(const aurora_infra_config_t *cfg)
      * infra_interval_ms" (see resolve_container_interval). */
 
     /* Container discovery */
-    if (g_cfg.target_pid == 0 && g_cfg.container_name[0] != '\0') {
+    if (g_cfg.target_pid == 0 && g_cfg.pod_uid[0] != '\0') {
+        if (aurora_infra_discover_pod_container(&g_cfg) == 0)
+            printf("AURORA_INFRA: Found pod container PID=%d cgroup=%s\n",
+                   g_cfg.target_pid, g_cfg.cgroup_path);
+        else
+            fprintf(stderr, "AURORA_INFRA: no process '%s' in pod %s, container metrics disabled\n",
+                    g_cfg.proc_name, g_cfg.pod_uid);
+    } else if (g_cfg.target_pid == 0 && g_cfg.container_name[0] != '\0') {
         printf("AURORA_INFRA: Discovering container '%s'...\n", g_cfg.container_name);
         if (aurora_infra_discover_container(&g_cfg) == 0) {
             printf("AURORA_INFRA: Found container PID=%d cgroup=%s\n",

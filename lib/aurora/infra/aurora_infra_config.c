@@ -70,6 +70,8 @@ static int str_is_yes(const char *s)
  *   --infra-interval <ms>
  *   --infra-container <name>
  *   --infra-container-interval <ms>
+ *   --infra-pod-uid <uid>           (Kubernetes: find the container in this pod's cgroup)
+ *   --infra-proc-name <comm>        (with --infra-pod-uid: process name of the RAN container)
  *   --infra-discover <manual|auto>
  *   --infra-gpu yes|no
  *   --infra-host-proc <prefix>
@@ -98,6 +100,12 @@ int aurora_infra_parse_cli(aurora_infra_config_t *cfg, int argc, char **argv)
             i++;
             strncpy(cfg->container_name, argv[i], AURORA_INFRA_CONTAINER_NAME_LEN - 1);
             cfg->container_name[AURORA_INFRA_CONTAINER_NAME_LEN - 1] = '\0';
+            consumed += 2;
+        } else if (!strcmp(argv[i], "--infra-pod-uid") && i + 1 < argc) {
+            snprintf(cfg->pod_uid, sizeof(cfg->pod_uid), "%s", argv[++i]);
+            consumed += 2;
+        } else if (!strcmp(argv[i], "--infra-proc-name") && i + 1 < argc) {
+            snprintf(cfg->proc_name, sizeof(cfg->proc_name), "%s", argv[++i]);
             consumed += 2;
         } else if (!strcmp(argv[i], "--infra-container-interval") && i + 1 < argc) {
             cfg->container_interval_ms = parse_ms(argv[++i]); /* 0 = fall back to --infra-interval */

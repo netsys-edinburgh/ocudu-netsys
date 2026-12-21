@@ -1263,6 +1263,94 @@ int aurora_infra_procfs_collect_gpu(const aurora_infra_config_t *cfg,
     return 0;
 }
 
+/* Finds a directory under dir whose name contains needle or needle2, descending at most depth levels into the
+ * kubelet's QoS directories (kubepods*, burstable, besteffort). */
+static int find_pod_cgroup(const char *dir, const char *needle, const char *needle2, int depth, char *out,
+                           size_t outsz)
+{
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int found = -1;
+    struct dirent *e;
+    while (found != 0 && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' || (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)) continue;
+        char path[AURORA_INFRA_PATH_LEN];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >= (int)sizeof(path)) continue;
+        if (strstr(e->d_name, needle) || strstr(e->d_name, needle2)) {
+            snprintf(out, outsz, "%s", path);
+            found = 0;
+        } else if (depth > 0 && (strncmp(e->d_name, "kubepods", 8) == 0 || strncmp(e->d_name, "burstable", 9) == 0 ||
+                                 strncmp(e->d_name, "besteffort", 10) == 0)) {
+            found = find_pod_cgroup(path, needle, needle2, depth - 1, out, outsz);
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+int aurora_infra_discover_pod_container(aurora_infra_config_t *cfg)
+{
+    if (!cfg || cfg->pod_uid[0] == '\0' || cfg->proc_name[0] == '\0') return -1;
+
+    /* cgroupfs driver: pod<uid>; systemd driver: ...-pod<uid with '_' for '-'>.slice. */
+    char needle[80], needle2[80];
+    snprintf(needle, sizeof(needle), "pod%s", cfg->pod_uid);
+    snprintf(needle2, sizeof(needle2), "pod%s", cfg->pod_uid);
+    for (char *c = needle2; *c; c++)
+        if (*c == '-') *c = '_';
+
+    char root[AURORA_INFRA_PATH_LEN], pod_dir[AURORA_INFRA_PATH_LEN];
+    build_path(root, sizeof(root), cfg->host_sys_prefix, "/sys/fs/cgroup");
+    if (find_pod_cgroup(root, needle, needle2, 3, pod_dir, sizeof(pod_dir)) != 0) {
+        fprintf(stderr, "AURORA_INFRA: no cgroup for pod %s under %s\n", cfg->pod_uid, root);
+        return -1;
+    }
+
+    /* Container cgroups of the pod. Their cgroup.procs list PIDs in the reader's PID namespace (0 for processes of
+     * other containers), so the RAN process is found in the host /proc instead, by name and by the container ID in
+     * its /proc/<pid>/cgroup. */
+    enum { MAX_POD_CONTAINERS = 32 };
+    char ctr_ids[MAX_POD_CONTAINERS][AURORA_INFRA_CONTAINER_NAME_LEN];
+    int  nof_ctrs = 0;
+    DIR *d = opendir(pod_dir);
+    if (!d) return -1;
+    struct dirent *e;
+    while (nof_ctrs < MAX_POD_CONTAINERS && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' || (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)) continue;
+        snprintf(ctr_ids[nof_ctrs], sizeof(ctr_ids[0]), "%.*s", (int)sizeof(ctr_ids[0]) - 1, e->d_name);
+        nof_ctrs++;
+    }
+    closedir(d);
+
+    char proc_root[AURORA_INFRA_PATH_LEN];
+    build_path(proc_root, sizeof(proc_root), cfg->host_proc_prefix, "/proc");
+    d = opendir(proc_root);
+    if (!d) return -1;
+    int found = -1;
+    while (found != 0 && (e = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        char path[AURORA_INFRA_PATH_LEN + 64], comm[32];
+        snprintf(path, sizeof(path), "%s/%s/comm", proc_root, e->d_name);
+        if (read_file(path, comm, sizeof(comm)) < 0) continue;
+        comm[strcspn(comm, "\n")] = '\0';
+        if (strcmp(comm, cfg->proc_name) != 0) continue;
+        char cgroup[1024];
+        snprintf(path, sizeof(path), "%s/%s/cgroup", proc_root, e->d_name);
+        if (read_file(path, cgroup, sizeof(cgroup)) < 0) continue;
+        for (int c = 0; c < nof_ctrs; c++) {
+            if (!strstr(cgroup, ctr_ids[c])) continue;
+            cfg->target_pid = (pid_t)atoi(e->d_name);
+            snprintf(cfg->cgroup_path, sizeof(cfg->cgroup_path), "%.*s/%s",
+                     (int)(sizeof(cfg->cgroup_path) - sizeof(ctr_ids[0]) - 2), pod_dir, ctr_ids[c]);
+            snprintf(cfg->container_name, sizeof(cfg->container_name), "%s", ctr_ids[c]);
+            found = 0;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 /* ===============================================================
  * Container Discovery
  * =============================================================== */

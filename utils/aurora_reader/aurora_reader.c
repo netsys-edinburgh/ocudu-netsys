@@ -2650,8 +2650,9 @@ int main(int argc, char **argv)
     aurora_infra_parse_cli(&g_infra_cfg, argc, argv);
 
     if (g_infra_cfg.enabled) {
-        /* Auto-select container from ran_type if not provided via CLI. */
-        if (g_infra_cfg.container_name[0] == '\0') {
+        /* Auto-select container from ran_type if not provided via CLI (docker only; a pod UID selects the
+         * container by process name). */
+        if (g_infra_cfg.container_name[0] == '\0' && g_infra_cfg.pod_uid[0] == '\0') {
             static const char *ran_hint[] = {"gnb","du","cu","cu_cp","cu_up"};
             const char *hint = (aurora_cfg.ran_type <= RAN_CU_UP)
                                ? ran_hint[aurora_cfg.ran_type] : "gnb";

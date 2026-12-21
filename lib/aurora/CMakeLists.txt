@@ -41,10 +41,20 @@ endif ()
 find_program(AURORA_CLANG_BPF clang DOC "clang for BPF compilation")
 find_program(AURORA_BPFTOOL bpftool PATHS /usr/sbin /sbin DOC "bpftool for BPF skeleton generation")
 
+# BPF target architecture: selects the PT_REGS layout (-D__TARGET_ARCH_<arch>) and the kernel type header
+# bpf/<arch>/vmlinux.h (bpftool btf dump file /sys/kernel/btf/vmlinux format c on a host of that architecture).
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(AURORA_BPF_ARCH x86)
+elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(AURORA_BPF_ARCH arm64)
+else ()
+    set(AURORA_BPF_ARCH "")
+endif ()
+
 set(AURORA_EBPF_AVAILABLE OFF)
-if (ENABLE_AURORA_EBPF AND LIBBPF_FOUND AND AURORA_CLANG_BPF AND AURORA_BPFTOOL)
+if (ENABLE_AURORA_EBPF AND LIBBPF_FOUND AND AURORA_CLANG_BPF AND AURORA_BPFTOOL AND AURORA_BPF_ARCH)
     set(AURORA_EBPF_AVAILABLE ON)
-    message(STATUS "AURORA: libbpf ${LIBBPF_VERSION}, clang and bpftool found - eBPF backends enabled")
+    message(STATUS "AURORA: libbpf ${LIBBPF_VERSION}, clang and bpftool found - eBPF backends enabled (${AURORA_BPF_ARCH})")
 else ()
     message(STATUS "AURORA: eBPF backends disabled (procfs only)")
 endif ()
@@ -60,10 +70,11 @@ function(aurora_bpf_skeleton name src_dir out_target)
     set(bpf_skel ${CMAKE_CURRENT_BINARY_DIR}/${name}.skel.h)
     add_custom_command(
             OUTPUT ${bpf_obj}
-            COMMAND ${AURORA_CLANG_BPF} -target bpf -O2 -g -D__TARGET_ARCH_x86
-            -I${src_dir} -I${CMAKE_CURRENT_SOURCE_DIR} -I${CMAKE_CURRENT_BINARY_DIR} ${AURORA_BPF_EXTRA_INCLUDES}
+            COMMAND ${AURORA_CLANG_BPF} -target bpf -O2 -g -D__TARGET_ARCH_${AURORA_BPF_ARCH}
+            -I${src_dir} -I${CMAKE_CURRENT_SOURCE_DIR}/bpf/${AURORA_BPF_ARCH} -I${CMAKE_CURRENT_SOURCE_DIR}
+            -I${CMAKE_CURRENT_BINARY_DIR} ${AURORA_BPF_EXTRA_INCLUDES}
             -c ${src_dir}/${name}.bpf.c -o ${bpf_obj}
-            DEPENDS ${src_dir}/${name}.bpf.c ${src_dir}/${name}.h ${CMAKE_CURRENT_SOURCE_DIR}/vmlinux.h
+            DEPENDS ${src_dir}/${name}.bpf.c ${src_dir}/${name}.h ${CMAKE_CURRENT_SOURCE_DIR}/bpf/${AURORA_BPF_ARCH}/vmlinux.h
             COMMENT "Compiling BPF program ${name}.bpf.c"
             VERBATIM)
     add_custom_command(
