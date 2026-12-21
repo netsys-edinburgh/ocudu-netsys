@@ -548,7 +548,7 @@ RUN for c in $(echo "${COMPONENT}" | tr ',' ' '); do \
       case "$c" in \
         gnb)         setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/gnb   && getcap /usr/local/bin/gnb ;; \
         du)          setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/odu   && getcap /usr/local/bin/odu ;; \
-        cu)          setcap cap_sys_nice,cap_ipc_lock+ep                     /usr/local/bin/ocu   && getcap /usr/local/bin/ocu ;; \
+        cu)          setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocu   && getcap /usr/local/bin/ocu ;; \
         cu-cp)       setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocucp && getcap /usr/local/bin/ocucp ;; \
         cu-up)       setcap cap_sys_nice,cap_ipc_lock,cap_perfmon,cap_bpf+ep /usr/local/bin/ocuup && getcap /usr/local/bin/ocuup ;; \
         ru-emulator) setcap cap_sys_nice,cap_ipc_lock+ep /usr/local/bin/ru_emulator && getcap /usr/local/bin/ru_emulator ;; \
