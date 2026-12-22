@@ -683,7 +683,7 @@ until it blocks, so the worker waits for up to one stressor busy slice whenever 
 | `load_max` | `load_min` | ramp end in percent (1-100); the load rises linearly from `load_min` to `load_max` over `duration_ms` |
 | `step_ms` | 1000 | ramp step (>= 100). stress-ng cannot change its load while running, so each step restarts it, leaving a gap of a few ms |
 | `slice_ms` | 1 | busy slice in ms (1-100), i.e. the longest wait it imposes on the worker per wake-up |
-| `prio_offset` | 0 | stressor priority relative to the worker (-10..10). `1` preempts the worker: a deterministic CPU steal of `load` % instead of competition |
+| `prio_offset` | 0 | stressor priority relative to the worker (-10..10), capped at 98, one below the listener thread. `1` preempts the worker: a deterministic CPU steal of `load` % instead of competition |
 | `cell` | all | MAC only: target `mac_sched#<cell>` |
 
 The reply reports what was targeted, e.g. `OK applied=1 ... threads=1 cpus=12 policy=SCHED_FIFO worker_prio=97
@@ -706,7 +706,8 @@ RAN process cannot inject itself (network impairment, host stress, ...):
   `aurora_anomaly` InfluxDB measurement. It reads `unknown` from a producer older than extension version 2.
 - The sidecar sends the label when it changes and re-sends it every second, so a restarted RAN process (label back to
   `normal`) gets it again within a second. One command costs the RAN process about 15 us of CPU on the listener
-  thread, which runs at normal priority and never preempts the real-time workers.
+  thread. The listener runs at the top `SCHED_FIFO` priority (99), so a stressor and the real-time workers filling
+  every CPU of the process cannot starve it and keep a burst from ending; it blocks in `select()` between commands.
 
 A sample is labelled by the label the RAN process holds when the sample is published. For an anomaly injected by
 another tool, set the label right before injecting it and back to `normal` right after stopping it.

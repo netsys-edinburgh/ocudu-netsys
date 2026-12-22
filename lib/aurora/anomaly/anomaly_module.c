@@ -810,6 +810,15 @@ static atomic_uint_fast64_t *stressor_until(anomaly_type_t type)
   return type == ANOM_TYPE_MAC_CONTENTION ? &g_runtime.state.mac_until_ms : &g_runtime.state.pdcp_until_ms;
 }
 
+/* Returns the highest stressor priority under @policy: one below the maximum, which the listener thread holds, so a
+ * stressor can never keep the listener from stopping it. */
+static int stressor_max_prio(int policy)
+{
+  int lo = sched_get_priority_min(policy);
+  int hi = sched_get_priority_max(policy);
+  return hi > lo ? hi - 1 : hi;
+}
+
 /* SET type=MAC_CONTENTION|PDCP_CONTENTION. Replaces a stressor of the same type that is still running. */
 static void start_contention(anomaly_type_t type, const parsed_cmd_t *cmd, char *out, size_t out_sz)
 {
@@ -847,7 +856,7 @@ static void start_contention(anomaly_type_t type, const parsed_cmd_t *cmd, char 
   if (policy_is_rt(t.policy)) {
     int prio = t.prio + cmd->prio_offset;
     int lo = sched_get_priority_min(t.policy);
-    int hi = sched_get_priority_max(t.policy);
+    int hi = stressor_max_prio(t.policy);
     st->prio = prio < lo ? lo : (prio > hi ? hi : prio);
   }
   st->slice_ms = cmd->slice_ms;
@@ -1283,6 +1292,14 @@ static int create_listener_socket(void)
 static void *listener_worker(void *arg)
 {
   (void)arg;
+
+  /* The stressors and the real-time RAN workers can fill every CPU this thread may run on. At SCHED_OTHER it would
+   * then starve, and with it the commands that end a burst. It blocks in select() almost all the time, so the top
+   * SCHED_FIFO priority (one above any stressor, see stressor_max_prio()) costs the RAN nothing. */
+  struct sched_param sp = {.sched_priority = sched_get_priority_max(SCHED_FIFO)};
+  int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+  if (rc != 0)
+    fprintf(stderr, "ANOMALY: listener stays at SCHED_OTHER (SCHED_FIFO %d: %s)\n", sp.sched_priority, strerror(rc));
 
   while (atomic_load(&g_runtime.running)) {
     fd_set rfds;
