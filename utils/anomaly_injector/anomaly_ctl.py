@@ -59,6 +59,15 @@ instead of one continuous anomaly; anomaly-ctl only sets the segment, the sideca
 process (MAC_CONTENTION, PDCP_CONTENTION, L1_THREAD_CONTENTION, QUEUE_TUNING, MEMORY_LEAK) with the remaining keys
 as SET parameters, labelled with "label" (default: the lower-case type).
 
+Live campaigns ("restart": false) leave the pods running: every segment is injected as soon as the previous one
+ends, without restart, warm-up or lease, and its labels go back to "normal" when it ends. "targets" sends each anomaly
+type to the Deployment that runs it (e.g. MAC_CONTENTION to a split DU, PDCP_CONTENTION to its CU; other types go to
+"deployment"); a MULTI is split into one injection per target, each labelled with its anomaly's "label" (default: the
+lower-case type), and applied all-or-nothing:
+  {"namespace": "...", "deployment": "<du>", "restart": false,
+   "targets": {"MAC_CONTENTION": "<du>", "PDCP_CONTENTION": "<cu>"},
+   "segments": [{"type": "NONE", "duration_s": 3600}, ...]}
+
 The log (--log, JSON lines) holds every step with wall-clock times; each "segment_recorded" line gives the label and
 the recorded window [record_start_us, record_end_us], comparable with the AURORA timestamp_us.
 """
@@ -121,11 +130,12 @@ class Kube:
             return 124, "", f"kubectl {' '.join(argv[:2])} timed out after {timeout} s"
         return p.returncode, p.stdout, p.stderr.strip()
 
-    def injector(self, argv, timeout=30):
-        """Runs `anomaly-injector <argv>` in the sidecar; returns the reply line ("" when it could not run)."""
+    def injector(self, argv, timeout=30, deployment=None):
+        """Runs `anomaly-injector <argv>` in the sidecar of @deployment (default: the campaign's); returns the reply
+        line ("" when it could not run)."""
         t0 = time.monotonic()
-        rc, out, err = self.run(
-            ["exec", f"deploy/{self.deployment}", "-c", self.container, "--", "anomaly-injector"] + argv, timeout)
+        rc, out, err = self.run(["exec", f"deploy/{deployment or self.deployment}", "-c", self.container, "--",
+                                 "anomaly-injector"] + argv, timeout)
         if rc == 0:
             self.latencies = (self.latencies + [time.monotonic() - t0])[-10:]
         reply = ""
@@ -141,6 +151,14 @@ class Kube:
         if not reply and rc != 0:
             reply = f"ERR kubectl exit {rc}: {err.splitlines()[-1] if err else ''}"
         return reply
+
+    def clear_all(self, deployment):
+        """Ends every anomaly and burst of the sidecar of @deployment (CLEAR type=ALL on its control port, which
+        `anomaly-injector send` would bypass); returns the reply line."""
+        code = ("import os,socket;s=socket.create_connection(('127.0.0.1',int(os.environ.get('ANOMALY_INJECTOR_PORT',"
+                "'47020'))),10);s.sendall(b'CLEAR type=ALL\\n');print(s.recv(4096).decode().strip())")
+        rc, out, err = self.run(["exec", f"deploy/{deployment}", "-c", self.container, "--", "python3", "-c", code])
+        return out.strip() if rc == 0 else f"ERR kubectl exit {rc}: {err.splitlines()[-1] if err else ''}"
 
     def exec_latency(self):
         """Worst recent `kubectl exec` round trip (s)."""
@@ -165,6 +183,7 @@ class Controller:
         self.kube = Kube(args, log)
         self.stop = threading.Event()
         self.lease_thread = None
+        self.targets = {}  # anomaly type -> Deployment (live campaigns)
 
     # -- pod -----------------------------------------------------------------------------------------------------------
     def restart_once(self):
@@ -238,24 +257,28 @@ class Controller:
         if self.stop.is_set():
             raise Abort("stopped")
 
+    @staticmethod
+    def segment_label(index, seg):
+        kind = str(seg.get("type", "")).upper()
+        if kind == "NONE":
+            return "normal"
+        if kind == "LABEL_ONLY":
+            return seg.get("label", "")
+        if kind == "MULTI":
+            anomalies = seg.get("anomalies", [])
+            if not anomalies:
+                raise Abort(f"segment {index}: MULTI without anomalies")
+            return seg.get("label", "+".join(a.get("type", "").lower() for a in anomalies))
+        if kind in INJECTED_TYPES:
+            return seg.get("label", kind.lower())
+        raise Abort(f"segment {index}: unknown type {kind}")
+
     def run_segment(self, index, seg, warmup):
         kind = str(seg.get("type", "")).upper()
         duration = float(seg.get("duration_s", 0))
         if duration <= 0:
             raise Abort(f"segment {index} without a positive duration_s: {seg}")
-        if kind == "NONE":
-            label = "normal"
-        elif kind == "LABEL_ONLY":
-            label = seg.get("label", "")
-        elif kind == "MULTI":
-            anomalies = seg.get("anomalies", [])
-            if not anomalies:
-                raise Abort(f"segment {index}: MULTI without anomalies")
-            label = seg.get("label", "+".join(a.get("type", "").lower() for a in anomalies))
-        elif kind in INJECTED_TYPES:
-            label = seg.get("label", kind.lower())
-        else:
-            raise Abort(f"segment {index}: unknown type {kind}")
+        label = self.segment_label(index, seg)
 
         self.log("segment_start", index=index, type=kind, label=label, duration_s=duration)
         for attempt in range(1, self.args.restart_retries + 2):
@@ -309,6 +332,97 @@ class Controller:
         self.wait_until(record_end)
         self.log("segment_recorded", index=index, type=kind, label=label,
                  record_start_us=int(record_start * 1e6), record_end_us=int(record_end * 1e6))
+
+    # -- live campaign (no restarts) -------------------------------------------------------------------------------
+    def target(self, kind):
+        return self.targets.get(kind.upper(), self.kube.deployment)
+
+    def live_injections(self, seg, label, duration_ms):
+        """Splits a segment into (deployment, anomaly-injector argv) pairs, one per target pod."""
+        kind = str(seg.get("type", "")).upper()
+        if kind == "MULTI":
+            groups = {}
+            for a in seg["anomalies"]:
+                groups.setdefault(self.target(a.get("type", "")), []).append(a)
+            out = []
+            for dep, anomalies in groups.items():
+                if len(anomalies) == 1:
+                    a = anomalies[0]
+                    out.append((dep, self.inject_argv(a, a.get("label", str(a.get("type", "")).lower()), duration_ms)))
+                else:
+                    spec = {"label": "+".join(a.get("label", a.get("type", "").lower()) for a in anomalies),
+                            "duration_ms": duration_ms,
+                            "anomalies": [dict(a, duration_ms=duration_ms) for a in anomalies]}
+                    out.append((dep, ["multi", json.dumps(spec)]))
+            return out
+        if kind == "LABEL_ONLY":
+            return [(self.kube.deployment, ["label", label, "--duration-ms", str(duration_ms)])]
+        return [(self.target(kind), self.inject_argv(seg, label, duration_ms))]
+
+    @staticmethod
+    def inject_argv(seg, label, duration_ms):
+        # A range given as a JSON list ("burst_ms": [800, 6000]) goes on the line as 800-6000.
+        params = [f"{k}={'-'.join(map(str, v)) if isinstance(v, (list, tuple)) else v}"
+                  for k, v in seg.items() if k not in ("type", "duration_s", "label")]
+        return ["inject", "--label", label, str(seg["type"]).upper(), f"duration_ms={duration_ms}"] + params
+
+    def label_all_normal(self, deployments):
+        for dep in deployments:
+            reply = self.kube.injector(["label", "normal"], deployment=dep)
+            if not reply.startswith("OK"):
+                self.log("warning", message=f"{dep}: label normal failed: {reply}")
+
+    def run_segment_live(self, index, seg, label):
+        kind = str(seg.get("type", "")).upper()
+        duration = float(seg["duration_s"])
+        self.log("segment_start", index=index, type=kind, label=label, duration_s=duration)
+        injections = [] if kind == "NONE" else self.live_injections(seg, label, int(duration * 1000))
+        applied = []
+        for dep, argv in injections:
+            reply = self.kube.injector(argv, timeout=60, deployment=dep)
+            self.log("inject", index=index, deployment=dep, type=kind, reply=reply, ok=reply.startswith("OK"))
+            if not reply.startswith("OK"):
+                for d in applied:  # all-or-nothing
+                    self.kube.clear_all(d)
+                self.label_all_normal(applied)
+                raise Abort(f"segment {index}: {kind} not applied on {dep}: {reply}")
+            applied.append(dep)
+        # The anomalies (and their bursts) end by themselves after duration_s, counted from their injection.
+        record_start = time.time()
+        record_end = record_start + duration
+        self.wait_until(record_end)
+        self.label_all_normal(applied)
+        self.log("segment_recorded", index=index, type=kind, label=label,
+                 record_start_us=int(record_start * 1e6), record_end_us=int(record_end * 1e6))
+
+    def run_campaign_live(self, campaign):
+        deployments = sorted({self.kube.deployment, *self.targets.values()})
+        self.log("campaign_start", mode="live", namespace=self.args.namespace, deployments=deployments,
+                 targets=self.targets)
+        for dep in deployments:
+            status = self.kube.injector(["status"], deployment=dep)
+            if not status.startswith("OK"):
+                self.log("campaign_aborted", reason=f"{dep}: anomaly module not answering: {status}")
+                return 1
+        rc = 0
+        try:
+            for i, seg in enumerate(self.segments(campaign)):
+                if float(seg.get("duration_s", 0)) <= 0:
+                    raise Abort(f"segment {i} without a positive duration_s: {seg}")
+                self.run_segment_live(i, seg, self.segment_label(i, seg))
+            self.log("campaign_done")
+        except Abort as e:
+            self.log("campaign_aborted", reason=str(e))
+            rc = 1
+        finally:
+            was_stopped = self.stop.is_set()
+            for dep in deployments:
+                self.log("clear", deployment=dep, reply=self.kube.clear_all(dep))
+            self.label_all_normal(deployments)
+            self.log("left_normal")
+            if was_stopped:
+                rc = 130
+        return rc
 
     def segments(self, campaign):
         if "random" in campaign:
@@ -430,6 +544,9 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: ctl.stop.set())
 
     if args.cmd == "run":
+        if campaign.get("restart", True) is False:
+            ctl.targets = {k.upper(): v for k, v in campaign.get("targets", {}).items()}
+            return ctl.run_campaign_live(campaign)
         return ctl.run_campaign(campaign)
     if args.cmd == "status":
         ran = ctl.kube.injector(["status"])
