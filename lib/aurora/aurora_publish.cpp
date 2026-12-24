@@ -1237,6 +1237,94 @@ void publish_f1(aurora_metrics& m, global_state& st)
   m.f1u_dds_failures = uint32_t(ev(f1u_event::dds_failure));
 }
 
+static_assert(sizeof(aurora_du_cell_t) % 8 == 0, "aurora_du_cell_t must keep 8-byte alignment");
+static_assert(sizeof(aurora_f1c_du_t) % 8 == 0, "aurora_f1c_du_t must keep 8-byte alignment");
+
+/// Version 10, DU: the cells the DU schedules and the PCell of every MAC UE slot.
+void publish_du_cells(aurora_metrics_ext& x, global_state& st)
+{
+  for (unsigned slot = 0; slot != max_nof_ues; ++slot) {
+    const mac_ue_acc& u = st.mac_ues[slot];
+    x.ue_pci[slot]      = get(u.active) ? get(u.pcell_pci) : AURORA_UE_PCI_UNKNOWN;
+  }
+  x.du_cell_count = 0;
+  for (unsigned i = 0; i != AURORA_MAX_DU_CELLS; ++i) {
+    du_cell_acc&      c = st.du_cells[i];
+    aurora_du_cell_t& o = x.du_cell[i];
+    const uint32_t    key = get(c.pci_plus1);
+    if (key == 0) {
+      std::memset(&o, 0, sizeof(o));
+      continue;
+    }
+    x.du_cell_count        = i + 1;
+    o.pci                  = uint16_t(key - 1);
+    o.valid                = 1;
+    o.nof_dl_prbs          = get(c.nof_dl_prbs);
+    o.nof_ul_prbs          = get(c.nof_ul_prbs);
+    o.sched_slots          = take(c.sched_slots);
+    o.dl_slots             = take(c.dl_slots);
+    o.ul_slots             = take(c.ul_slots);
+    const uint64_t lat_sum = take(c.sched_latency_sum_us);
+    o.sched_latency_max_us = uint32_t(take(c.sched_latency_max_us));
+    o.sched_latency_avg_us = o.sched_slots != 0 ? float(double(lat_sum) / o.sched_slots) : 0.0F;
+    o.dl_grants            = take(c.dl_grants);
+    o.ul_grants            = take(c.ul_grants);
+    o.dl_retx_grants       = take(c.dl_retx_grants);
+    o.ul_retx_grants       = take(c.ul_retx_grants);
+    o.dl_prbs              = take(c.dl_prbs);
+    o.ul_prbs              = take(c.ul_prbs);
+    o.dl_tbs_bytes         = take(c.dl_tbs_bytes);
+    o.ul_tbs_bytes         = take(c.ul_tbs_bytes);
+    const uint64_t dl_mcs  = take(c.dl_mcs_sum);
+    const uint64_t ul_mcs  = take(c.ul_mcs_sum);
+    o.dl_mcs_avg           = o.dl_grants != 0 ? float(double(dl_mcs) / o.dl_grants) : 0.0F;
+    o.ul_mcs_avg           = o.ul_grants != 0 ? float(double(ul_mcs) / o.ul_grants) : 0.0F;
+    const double dl_cap    = double(o.nof_dl_prbs) * o.dl_slots;
+    const double ul_cap    = double(o.nof_ul_prbs) * o.ul_slots;
+    o.dl_prb_util_pct      = dl_cap > 0 ? float(std::min(100.0, 100.0 * double(o.dl_prbs) / dl_cap)) : 0.0F;
+    o.ul_prb_util_pct      = ul_cap > 0 ? float(std::min(100.0, 100.0 * double(o.ul_prbs) / ul_cap)) : 0.0F;
+    o.nof_ues              = 0;
+    for (unsigned slot = 0; slot != max_nof_ues; ++slot) {
+      o.nof_ues += x.ue_pci[slot] == uint32_t(o.pci) ? 1U : 0U;
+    }
+  }
+}
+
+/// Version 10, CU: the CU-CP UE of every CU-UP UE slot and the F1-C traffic per DU association.
+void publish_cu_dus(aurora_metrics_ext& x, global_state& st)
+{
+  for (unsigned slot = 0; slot != max_nof_ues; ++slot) {
+    const uint64_t id_plus1     = get(st.cu_up_e1ap_plus1[slot]);
+    x.cu_up_ue_cucp_index[slot] = 0;
+    if (id_plus1 == 0) {
+      continue;
+    }
+    const e1ap_cucp_link& l = st.cucp_e1ap[(id_plus1 - 1) % max_nof_ues];
+    if (l.e1ap_id_plus1.load(std::memory_order_acquire) == id_plus1) {
+      x.cu_up_ue_cucp_index[slot] = get(l.cu_cp_ue_index) + 1;
+    }
+  }
+  x.f1c_du_count = 0;
+  for (unsigned i = 0; i != AURORA_MAX_F1C_DUS; ++i) {
+    f1c_du_acc&      d = st.f1c_dus[i];
+    aurora_f1c_du_t& o = x.f1c_du[i];
+    if (!get(d.used)) {
+      std::memset(&o, 0, sizeof(o));
+      continue;
+    }
+    x.f1c_du_count = i + 1;
+    o.gnb_du_id    = get(d.gnb_du_id);
+    o.valid        = 1;
+    o.links_up     = get(d.link_up);
+    o.dl_msgs      = take(d.msgs[0]);
+    o.ul_msgs      = take(d.msgs[1]);
+    o.dl_bytes     = take(d.bytes[0]);
+    o.ul_bytes     = take(d.bytes[1]);
+    o.dl_rrc_msgs  = take(d.rrc_msgs[0]);
+    o.ul_rrc_msgs  = take(d.rrc_msgs[1]);
+  }
+}
+
 void publish_rusage(aurora_metrics& m)
 {
   static rusage prev{};
@@ -1314,6 +1402,8 @@ void detail::publish_interval(aurora_metrics& m, global_state& st)
     m.kpm_metrics[0].value = m.ext.rrc.conn_cur;
   }
   publish_f1(m, st);
+  publish_du_cells(m.ext, st);
+  publish_cu_dus(m.ext, st);
   publish_rusage(m);
   detail::publish_bufpool(m.ext);
 

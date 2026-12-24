@@ -153,7 +153,7 @@ void aurora::record_flow(flow f, uint64_t nof_bytes) noexcept
 // ---------------------------------------------------------------------------------------------------------------------
 // MAC / scheduler.
 
-void aurora::on_ue_created(unsigned ue_index, uint16_t rnti) noexcept
+void aurora::on_ue_created(unsigned ue_index, uint16_t rnti, unsigned pcell_pci) noexcept
 {
   global_state* s = st();
   if (s == nullptr) {
@@ -164,6 +164,7 @@ void aurora::on_ue_created(unsigned ue_index, uint16_t rnti) noexcept
   reset_mac_ue(u);
   set(u.reset_starvation, true);
   set(u.rnti, rnti);
+  set(u.pcell_pci, uint32_t(pcell_pci));
   set(u.owner, uint32_t(ue_index));
   u.active.store(true, std::memory_order_release);
   add(s->ue_attach, 1U);
@@ -542,6 +543,56 @@ void aurora::on_scheduler_slot(unsigned                  pci,
   atomic_max(s->sched_latency_max_us, lat);
   auto bin = std::min<uint64_t>(lat / static_cast<uint64_t>(sched_lat_hist_bin_width.count()), sched_lat_hist_bins - 1);
   add(s->sched_lat_hist[bin], 1U);
+}
+
+/// Returns the du_cells entry of cell `pci`, claiming a free one for a new cell; nullptr when every entry is taken.
+static du_cell_acc* du_cell(global_state& s, unsigned pci)
+{
+  const uint32_t key = uint32_t(pci) + 1;
+  for (du_cell_acc& c : s.du_cells) {
+    uint32_t cur = c.pci_plus1.load(std::memory_order_acquire);
+    if (cur == 0 && c.pci_plus1.compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+      return &c;
+    }
+    if (cur == key) {
+      return &c;
+    }
+  }
+  return nullptr;
+}
+
+void aurora::on_sched_cell_slot(const sched_cell_slot& slot) noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return;
+  }
+  du_cell_acc* c = du_cell(*s, slot.pci);
+  if (c == nullptr) {
+    return;
+  }
+  set(c->nof_dl_prbs, uint32_t(slot.nof_dl_prbs));
+  set(c->nof_ul_prbs, uint32_t(slot.nof_ul_prbs));
+  add(c->sched_slots, 1U);
+  if (slot.is_dl_slot) {
+    add(c->dl_slots, 1U);
+  }
+  if (slot.is_ul_slot) {
+    add(c->ul_slots, 1U);
+  }
+  auto lat = static_cast<uint64_t>(std::max<int64_t>(slot.decision_latency.count(), 0));
+  add(c->sched_latency_sum_us, lat);
+  atomic_max(c->sched_latency_max_us, lat);
+  add(c->dl_grants, uint32_t(slot.dl_grants));
+  add(c->ul_grants, uint32_t(slot.ul_grants));
+  add(c->dl_retx_grants, uint32_t(slot.dl_retx_grants));
+  add(c->ul_retx_grants, uint32_t(slot.ul_retx_grants));
+  add(c->dl_prbs, uint64_t(slot.dl_prbs));
+  add(c->ul_prbs, uint64_t(slot.ul_prbs));
+  add(c->dl_tbs_bytes, slot.dl_tbs_bytes);
+  add(c->ul_tbs_bytes, slot.ul_tbs_bytes);
+  add(c->dl_mcs_sum, uint64_t(slot.dl_mcs_sum));
+  add(c->ul_mcs_sum, uint64_t(slot.ul_mcs_sum));
 }
 
 void aurora::on_sched_failed_allocs(const sched_failed_allocs& failed) noexcept
@@ -1546,6 +1597,94 @@ void aurora::on_f1c_link_down() noexcept
     uint32_t cur = s->f1c.links_up.load(std::memory_order_relaxed);
     while (cur != 0 && !s->f1c.links_up.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {
     }
+  }
+}
+
+static f1c_du_acc* f1c_du(int du_slot)
+{
+  global_state* s = st();
+  if (s == nullptr || du_slot < 0 || du_slot >= int(AURORA_MAX_F1C_DUS)) {
+    return nullptr;
+  }
+  return &s->f1c_dus[unsigned(du_slot)];
+}
+
+int aurora::on_f1c_du_open() noexcept
+{
+  global_state* s = st();
+  if (s == nullptr) {
+    return -1;
+  }
+  for (unsigned i = 0; i != AURORA_MAX_F1C_DUS; ++i) {
+    f1c_du_acc& d    = s->f1c_dus[i];
+    bool        used = false;
+    if (d.used.compare_exchange_strong(used, true, std::memory_order_acq_rel)) {
+      set(d.gnb_du_id, uint64_t{0});
+      set(d.link_up, 0U);
+      for (unsigned dir = 0; dir != 2; ++dir) {
+        set(d.msgs[dir], uint64_t{0});
+        set(d.bytes[dir], uint64_t{0});
+        set(d.rrc_msgs[dir], uint64_t{0});
+      }
+      return int(i);
+    }
+  }
+  return -1;
+}
+
+void aurora::on_f1c_du_close(int du_slot) noexcept
+{
+  if (f1c_du_acc* d = f1c_du(du_slot)) {
+    set(d->link_up, 0U);
+    d->used.store(false, std::memory_order_release);
+  }
+}
+
+void aurora::on_f1c_du_id(int du_slot, uint64_t gnb_du_id) noexcept
+{
+  if (f1c_du_acc* d = f1c_du(du_slot)) {
+    set(d->gnb_du_id, gnb_du_id);
+  }
+}
+
+void aurora::on_f1c_du_link_up(int du_slot) noexcept
+{
+  if (f1c_du_acc* d = f1c_du(du_slot)) {
+    set(d->link_up, 1U);
+  }
+}
+
+void aurora::on_f1c_du_message(int du_slot, f1c_dir dir, f1c_proc proc, uint32_t nof_bytes) noexcept
+{
+  f1c_du_acc* d = f1c_du(du_slot);
+  if (d == nullptr) {
+    return;
+  }
+  const unsigned i = static_cast<unsigned>(dir) & 1U;
+  add(d->msgs[i], uint64_t{1});
+  add(d->bytes[i], uint64_t(nof_bytes));
+  if (proc == f1c_proc::dl_rrc || proc == f1c_proc::ul_rrc || proc == f1c_proc::init_ul_rrc) {
+    add(d->rrc_msgs[i], uint64_t{1});
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// E1AP UE links (CU-UP UE -> CU-CP UE).
+// ---------------------------------------------------------------------------------------------------------------------
+
+void aurora::on_e1ap_cu_cp_ue(unsigned cu_cp_ue_index, uint64_t cu_cp_ue_e1ap_id) noexcept
+{
+  if (global_state* s = st()) {
+    e1ap_cucp_link& l = s->cucp_e1ap[cu_cp_ue_e1ap_id % max_nof_ues];
+    set(l.cu_cp_ue_index, uint32_t(cu_cp_ue_index));
+    l.e1ap_id_plus1.store(cu_cp_ue_e1ap_id + 1, std::memory_order_release);
+  }
+}
+
+void aurora::on_e1ap_cu_up_ue(unsigned cu_up_ue_index, uint64_t cu_cp_ue_e1ap_id) noexcept
+{
+  if (global_state* s = st()) {
+    set(s->cu_up_e1ap_plus1[ue_slot(cu_up_ue_index)], cu_cp_ue_e1ap_id + 1);
   }
 }
 

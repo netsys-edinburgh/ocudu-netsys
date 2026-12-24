@@ -12,6 +12,7 @@
 #include "ocudu/pcap/dlt_pcap.h"
 #include "ocudu/support/error_handling.h"
 #include <cstdint>
+#include <memory>
 
 using namespace ocudu;
 
@@ -41,6 +42,7 @@ public:
 
     f1c_aurora::record_message(msg, aurora::f1c_dir::dl, tx_sdu.length());
     link.on_dl_message(msg);
+    du->on_message(msg, aurora::f1c_dir::dl, tx_sdu.length());
 
     // Push Tx PDU to pcap.
     if (pcap_writer.is_write_enabled()) {
@@ -56,6 +58,10 @@ private:
   dlt_pcap&                                      pcap_writer;
   ocudulog::basic_logger&                        logger;
   f1c_aurora::link_tracker                       link;
+
+public:
+  /// Per-DU accounting of the association, shared with the receiving side.
+  std::shared_ptr<f1c_aurora::du_link> du = std::make_shared<f1c_aurora::du_link>();
 };
 
 /// Notifier passed to the SCTP GW, which the GW will use to forward F1AP Rx PDUs to the CU-CP.
@@ -80,6 +86,9 @@ public:
       return false;
     }
     f1c_aurora::record_message(msg, aurora::f1c_dir::ul, sdu.length());
+    if (du != nullptr) {
+      du->on_message(msg, aurora::f1c_dir::ul, sdu.length());
+    }
 
     // Forward SCTP Rx SDU to pcap, if enabled.
     if (pcap_writer.is_write_enabled()) {
@@ -96,6 +105,10 @@ private:
   std::unique_ptr<f1ap_message_notifier> f1ap_notifier;
   dlt_pcap&                              pcap_writer;
   ocudulog::basic_logger&                logger;
+
+public:
+  /// Per-DU accounting of the association, shared with the sending side.
+  std::shared_ptr<f1c_aurora::du_link> du;
 };
 
 /// Adapter of the SCTP server to the F1-C interface of the CU-CP.
@@ -132,6 +145,7 @@ public:
   {
     // Create an unpacked F1AP PDU notifier and pass it to the CU-CP.
     auto f1c_sender = std::make_unique<f1c_to_gw_pdu_notifier>(std::move(sctp_send_notifier), params.pcap, logger);
+    std::shared_ptr<f1c_aurora::du_link> du = f1c_sender->du;
 
     std::unique_ptr<f1ap_message_notifier> f1c_receiver =
         cu_f1c_handler->handle_new_du_connection(std::move(f1c_sender));
@@ -141,7 +155,9 @@ public:
       return nullptr;
     }
 
-    return std::make_unique<gw_to_f1c_pdu_notifier>(std::move(f1c_receiver), params.pcap, logger);
+    auto receiver = std::make_unique<gw_to_f1c_pdu_notifier>(std::move(f1c_receiver), params.pcap, logger);
+    receiver->du  = std::move(du);
+    return receiver;
   }
 
 private:

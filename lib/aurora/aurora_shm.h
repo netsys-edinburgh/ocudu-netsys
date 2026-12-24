@@ -316,14 +316,18 @@ typedef struct {
  * OCUDU extension (appended after the OAI layout, which stays byte-identical so OAI-built readers keep working on the
  * common prefix). Check `ext.version` / `ext.size` before using it.
  * =================================================================================================================== */
-#define AURORA_EXT_VERSION         9   /* 2: anomaly_label, 3: ul_phy, 4: sched/du_high, 5: rlc/pdcp, 6: cu-cp,
-                                          7: l1_fapi, 8: bufpool, 9: ue_ext/ho_du_overflow */
+#define AURORA_EXT_VERSION         10  /* 2: anomaly_label, 3: ul_phy, 4: sched/du_high, 5: rlc/pdcp, 6: cu-cp,
+                                          7: l1_fapi, 8: bufpool, 9: ue_ext/ho_du_overflow,
+                                          10: du_cell/ue_pci, cu_up_ue_cucp_index/f1c_du */
 #define AURORA_ANOMALY_LABEL_LEN   32  /* anomaly_label, NUL included */
 #define AURORA_CSI_MAX_RS          4   /* csi_max_nof_reported_rs */
 #define AURORA_CSI_MAX_SUBBANDS    18  /* csi_max_nof_subbands */
 #define AURORA_CSI_MAX_T2_LAYERS   2   /* max_nof_typeII_layers */
 #define AURORA_CSI_MAX_T2_COEFFS   8   /* max_nof_typeII_coefficients */
 #define AURORA_MAX_HO_DUS          16
+#define AURORA_MAX_DU_CELLS        16  /* cells scheduled by one DU (du_cell[]) */
+#define AURORA_MAX_F1C_DUS         16  /* F1-C associations of one CU-CP (f1c_du[]) */
+#define AURORA_UE_PCI_UNKNOWN      0xFFFFFFFFu
 #define AURORA_CSI_NOT_REPORTED    0xFF
 
 /* PMI codebook of the last CSI report (aurora_csi_ue_stats_t.pmi_type). */
@@ -708,6 +712,47 @@ typedef struct {
     uint32_t err_ind;                 /* ERROR.indications (breakdown pooled in ext.sched_err_ind) */
 } aurora_l1_fapi_sector_t;
 
+/* One cell scheduled by the DU (Version 10), from the scheduler result of every slot of the cell. Interval values,
+ * except pci and the PRB counts. */
+typedef struct {
+    uint16_t pci;
+    uint16_t valid;
+    uint32_t nof_dl_prbs;             /* PRBs of the cell (DL / UL BWP) */
+    uint32_t nof_ul_prbs;
+    uint32_t sched_slots;             /* slots the scheduler ran for the cell */
+    uint32_t dl_slots;                /* slots with DL symbols */
+    uint32_t ul_slots;                /* slots with UL symbols */
+    uint32_t sched_latency_max_us;    /* scheduler decision latency */
+    float    sched_latency_avg_us;
+    uint32_t dl_grants;               /* PDSCH UE grants (new transmissions and retransmissions) */
+    uint32_t ul_grants;               /* PUSCH UE grants */
+    uint32_t dl_retx_grants;
+    uint32_t ul_retx_grants;
+    uint64_t dl_prbs;                 /* PRBs over every grant */
+    uint64_t ul_prbs;
+    uint64_t dl_tbs_bytes;            /* TB bytes over every grant */
+    uint64_t ul_tbs_bytes;
+    float    dl_mcs_avg;              /* per grant */
+    float    ul_mcs_avg;
+    float    dl_prb_util_pct;         /* dl_prbs / (nof_dl_prbs * dl_slots) */
+    float    ul_prb_util_pct;
+    uint32_t nof_ues;                 /* MAC UEs with this PCell (gauge) */
+    uint32_t _pad;
+} aurora_du_cell_t;
+
+/* F1-C traffic of one DU association of the CU-CP (Version 10). Interval values, except gnb_du_id, links_up. */
+typedef struct {
+    uint64_t gnb_du_id;               /* from F1 Setup; 0 until then */
+    uint32_t valid;
+    uint32_t links_up;                /* 1 from the F1 Setup Response until the association closes */
+    uint64_t dl_msgs;                 /* F1AP messages CU-CP -> DU */
+    uint64_t ul_msgs;
+    uint64_t dl_bytes;                /* encoded F1AP bytes */
+    uint64_t ul_bytes;
+    uint64_t dl_rrc_msgs;             /* DL / UL RRC Message Transfers */
+    uint64_t ul_rrc_msgs;
+} aurora_f1c_du_t;
+
 /* A F1AP request without outcome after this time counts as a procedure timeout. */
 #define AURORA_F1C_PROC_TIMEOUT_MS 5000
 
@@ -829,6 +874,17 @@ struct aurora_metrics_ext {
     aurora_ue_ext_t         ue_ext[MAX_NO_UEs];
     uint32_t                ho_du_overflow;
     uint32_t                _pad6;
+    /* Version 10. DU: the cells the DU schedules (du_cell_count valid entries, in order of their first slot) and the
+     * PCell PCI of every MAC UE slot (indexed like mac_ue_stats, AURORA_UE_PCI_UNKNOWN when free or unknown).
+     * CU: the CU-CP UE index + 1 of every CU-UP UE slot (indexed like pdcp_stats / gtp_tunnel_stats, 0 when unknown),
+     * linked through the gNB-CU-CP UE E1AP ID when CU-CP and CU-UP share the process, and the F1-C traffic per DU
+     * association. */
+    uint32_t                du_cell_count;
+    uint32_t                f1c_du_count;
+    aurora_du_cell_t        du_cell[AURORA_MAX_DU_CELLS];
+    uint32_t                ue_pci[MAX_NO_UEs];
+    uint32_t                cu_up_ue_cucp_index[MAX_NO_UEs];
+    aurora_f1c_du_t         f1c_du[AURORA_MAX_F1C_DUS];
 };
 
 /* One F1AP elementary procedure (request / response) over the collection interval. */

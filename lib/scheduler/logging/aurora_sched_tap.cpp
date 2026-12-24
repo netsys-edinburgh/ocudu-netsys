@@ -36,6 +36,14 @@ void ocudu::aurora_report_slot_result(const cell_configuration&  cell_cfg,
     return;
   }
 
+  aurora::sched_cell_slot cell;
+  cell.pci              = static_cast<unsigned>(cell_cfg.params.pci);
+  cell.nof_dl_prbs      = cell_cfg.nof_dl_prbs;
+  cell.nof_ul_prbs      = cell_cfg.nof_ul_prbs;
+  cell.is_dl_slot       = result.dl.nof_dl_symbols > 0;
+  cell.is_ul_slot       = result.ul.nof_ul_symbols > 0;
+  cell.decision_latency = decision_latency;
+
   for (const dl_msg_alloc& grant : result.dl.ue_grants) {
     if (grant.pdsch_cfg.codewords.empty()) {
       continue;
@@ -54,6 +62,11 @@ void ocudu::aurora_report_slot_result(const cell_configuration&  cell_cfg,
     g.sfn        = sl_tx.sfn();
     g.slot_index = sl_tx.slot_index();
     aurora::on_pdsch_grant(g);
+    cell.dl_grants++;
+    cell.dl_retx_grants += g.nof_retxs != 0 ? 1 : 0;
+    cell.dl_prbs += g.nof_prbs;
+    cell.dl_tbs_bytes += g.tbs_bytes;
+    cell.dl_mcs_sum += g.mcs;
   }
 
   for (const ul_sched_info& grant : result.ul.puschs) {
@@ -68,6 +81,11 @@ void ocudu::aurora_report_slot_result(const cell_configuration&  cell_cfg,
     g.sfn        = sl_tx.sfn();
     g.slot_index = sl_tx.slot_index();
     aurora::on_pusch_grant(g);
+    cell.ul_grants++;
+    cell.ul_retx_grants += g.nof_retxs != 0 ? 1 : 0;
+    cell.ul_prbs += g.nof_prbs;
+    cell.ul_tbs_bytes += g.tbs_bytes;
+    cell.ul_mcs_sum += g.mcs;
   }
 
   const failed_alloc_attempts& failed = result.failed_attempts;
@@ -87,6 +105,7 @@ void ocudu::aurora_report_slot_result(const cell_configuration&  cell_cfg,
                             cell_cfg.nof_dl_prbs,
                             result.dl.nof_dl_symbols > 0,
                             result.ul.nof_ul_symbols > 0);
+  aurora::on_sched_cell_slot(cell);
 }
 
 void ocudu::aurora_report_csi(unsigned ue_index, const csi_meas_config* csi_meas_cfg, const csi_report_data& csi)

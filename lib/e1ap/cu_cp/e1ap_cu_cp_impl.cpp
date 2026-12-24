@@ -13,6 +13,7 @@
 #include "procedures/bearer_context_release_procedure.h"
 #include "procedures/bearer_context_setup_procedure.h"
 #include "ocudu/asn1/e1ap/e1ap.h"
+#include "ocudu/aurora/aurora.h"
 #include "ocudu/e1ap/cu_cp/inactivity_notification.h"
 #include "ocudu/ran/cause/e1ap_cause.h"
 #include "ocudu/ran/cu_cp_types.h"
@@ -134,6 +135,7 @@ e1ap_cu_cp_impl::handle_bearer_context_setup_request(const e1ap_bearer_context_s
   }
 
   e1ap_ue_context& ue_ctxt = ue_ctxt_list[cu_cp_ue_e1ap_id];
+  aurora::on_e1ap_cu_cp_ue(static_cast<unsigned>(request.ue_index), to_underlying(cu_cp_ue_e1ap_id));
 
   e1ap_message e1ap_msg;
   e1ap_msg.pdu.set_init_msg().load_info_obj(ASN1_E1AP_ID_BEARER_CONTEXT_SETUP);

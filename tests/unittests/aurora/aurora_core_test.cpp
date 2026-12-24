@@ -1492,3 +1492,128 @@ TEST(aurora_thread_whitelist, multi_line_yaml_whitespace_is_trimmed)
   EXPECT_TRUE(aurora_thread_name_matches("ws_server"));
   EXPECT_FALSE(aurora_thread_name_matches("radio2"));
 }
+
+TEST_F(aurora_core_test, du_cells_are_published_per_pci_with_their_ues)
+{
+  on_ue_created(0, 0x4601, 103);
+  on_ue_created(1, 0x4602, 104);
+  on_ue_created(2, 0x4603, 104);
+  on_ue_created(3, 0x4604);
+
+  sched_cell_slot a;
+  a.pci              = 103;
+  a.nof_dl_prbs      = 100;
+  a.nof_ul_prbs      = 100;
+  a.is_dl_slot       = true;
+  a.decision_latency = std::chrono::microseconds{20};
+  a.dl_grants        = 2;
+  a.dl_retx_grants   = 1;
+  a.dl_prbs          = 50;
+  a.dl_tbs_bytes     = 1000;
+  a.dl_mcs_sum       = 40;
+  on_sched_cell_slot(a);
+  a.decision_latency = std::chrono::microseconds{40};
+  on_sched_cell_slot(a);
+
+  sched_cell_slot b;
+  b.pci          = 104;
+  b.nof_dl_prbs  = 50;
+  b.nof_ul_prbs  = 50;
+  b.is_ul_slot   = true;
+  b.ul_grants    = 1;
+  b.ul_prbs      = 25;
+  b.ul_tbs_bytes = 300;
+  b.ul_mcs_sum   = 9;
+  on_sched_cell_slot(b);
+
+  const aurora_metrics& r = publish();
+  ASSERT_EQ(r.ext.du_cell_count, 2U);
+  const aurora_du_cell_t& c0 = r.ext.du_cell[0];
+  EXPECT_EQ(c0.pci, 103U);
+  EXPECT_EQ(c0.valid, 1U);
+  EXPECT_EQ(c0.sched_slots, 2U);
+  EXPECT_EQ(c0.dl_slots, 2U);
+  EXPECT_EQ(c0.ul_slots, 0U);
+  EXPECT_FLOAT_EQ(c0.sched_latency_avg_us, 30.0F);
+  EXPECT_EQ(c0.sched_latency_max_us, 40U);
+  EXPECT_EQ(c0.dl_grants, 4U);
+  EXPECT_EQ(c0.dl_retx_grants, 2U);
+  EXPECT_EQ(c0.dl_prbs, 100U);
+  EXPECT_EQ(c0.dl_tbs_bytes, 2000U);
+  EXPECT_FLOAT_EQ(c0.dl_mcs_avg, 20.0F);
+  EXPECT_FLOAT_EQ(c0.dl_prb_util_pct, 50.0F);
+  EXPECT_EQ(c0.nof_ues, 1U);
+  const aurora_du_cell_t& c1 = r.ext.du_cell[1];
+  EXPECT_EQ(c1.pci, 104U);
+  EXPECT_EQ(c1.ul_grants, 1U);
+  EXPECT_FLOAT_EQ(c1.ul_mcs_avg, 9.0F);
+  EXPECT_FLOAT_EQ(c1.ul_prb_util_pct, 50.0F);
+  EXPECT_EQ(c1.nof_ues, 2U);
+  EXPECT_EQ(r.ext.ue_pci[0], 103U);
+  EXPECT_EQ(r.ext.ue_pci[2], 104U);
+  EXPECT_EQ(r.ext.ue_pci[3], AURORA_UE_PCI_UNKNOWN);
+  EXPECT_EQ(r.ext.ue_pci[4], AURORA_UE_PCI_UNKNOWN);
+
+  // Interval counters restart; the cells stay.
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.du_cell_count, 2U);
+  EXPECT_EQ(r2.ext.du_cell[0].dl_grants, 0U);
+  EXPECT_EQ(r2.ext.du_cell[0].nof_dl_prbs, 100U);
+}
+
+TEST_F(aurora_core_test, f1c_traffic_is_counted_per_du_association)
+{
+  int du1 = on_f1c_du_open();
+  int du2 = on_f1c_du_open();
+  ASSERT_EQ(du1, 0);
+  ASSERT_EQ(du2, 1);
+  on_f1c_du_id(du1, 11);
+  on_f1c_du_id(du2, 22);
+  on_f1c_du_message(du1, f1c_dir::ul, f1c_proc::f1_setup, 300);
+  on_f1c_du_message(du1, f1c_dir::dl, f1c_proc::f1_setup, 100);
+  on_f1c_du_link_up(du1);
+  on_f1c_du_message(du1, f1c_dir::dl, f1c_proc::dl_rrc, 60);
+  on_f1c_du_message(du2, f1c_dir::ul, f1c_proc::init_ul_rrc, 80);
+
+  const aurora_metrics& r = publish();
+  ASSERT_EQ(r.ext.f1c_du_count, 2U);
+  EXPECT_EQ(r.ext.f1c_du[0].gnb_du_id, 11U);
+  EXPECT_EQ(r.ext.f1c_du[0].links_up, 1U);
+  EXPECT_EQ(r.ext.f1c_du[0].dl_msgs, 2U);
+  EXPECT_EQ(r.ext.f1c_du[0].ul_msgs, 1U);
+  EXPECT_EQ(r.ext.f1c_du[0].dl_bytes, 160U);
+  EXPECT_EQ(r.ext.f1c_du[0].dl_rrc_msgs, 1U);
+  EXPECT_EQ(r.ext.f1c_du[1].gnb_du_id, 22U);
+  EXPECT_EQ(r.ext.f1c_du[1].links_up, 0U);
+  EXPECT_EQ(r.ext.f1c_du[1].ul_rrc_msgs, 1U);
+
+  // A closed association frees its slot for the next one.
+  on_f1c_du_close(du1);
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.f1c_du[0].valid, 0U);
+  EXPECT_EQ(r2.ext.f1c_du_count, 2U);
+  EXPECT_EQ(on_f1c_du_open(), 0);
+  EXPECT_EQ(on_f1c_du_open(), 2);
+  on_f1c_du_message(-1, f1c_dir::dl, f1c_proc::other, 10);
+  on_f1c_du_message(int(AURORA_MAX_F1C_DUS), f1c_dir::dl, f1c_proc::other, 10);
+}
+
+TEST_F(aurora_core_test, cu_up_ues_link_to_cu_cp_ues_through_the_e1ap_id)
+{
+  on_e1ap_cu_cp_ue(5, 1000);
+  on_e1ap_cu_cp_ue(6, 1001);
+  on_e1ap_cu_up_ue(0, 1001);
+  on_e1ap_cu_up_ue(1, 1000);
+  on_e1ap_cu_up_ue(2, 4242); // no CU-CP UE with that E1AP ID
+
+  const aurora_metrics& r = publish();
+  EXPECT_EQ(r.ext.cu_up_ue_cucp_index[0], 7U);
+  EXPECT_EQ(r.ext.cu_up_ue_cucp_index[1], 6U);
+  EXPECT_EQ(r.ext.cu_up_ue_cucp_index[2], 0U);
+  EXPECT_EQ(r.ext.cu_up_ue_cucp_index[3], 0U);
+
+  // A newer E1AP ID in the same table entry replaces the old link.
+  on_e1ap_cu_cp_ue(8, 1001 + max_nof_ues);
+  const aurora_metrics& r2 = publish();
+  EXPECT_EQ(r2.ext.cu_up_ue_cucp_index[0], 0U);
+}

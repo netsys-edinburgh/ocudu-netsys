@@ -231,6 +231,8 @@ struct mac_ue_acc {
   std::atomic<uint32_t> pusch_kos{0}, pucch_kos{0};
   std::atomic<bool>     ul_failure{false};
   std::atomic<uint64_t> ul_failure_since_ns{0};
+  /// PCI of the PCell (Version 10), unknown_pci when not known.
+  std::atomic<uint32_t> pcell_pci{unknown_pci};
 
   // UL L1 measurements of the interval (FAPI CRC.indication / UCI.indication).
   db_acc pusch_rsrp, pusch_rssi, pucch_rsrp, pucch_rssi;
@@ -422,6 +424,31 @@ struct fapi_sector_acc {
   std::atomic<uint32_t> valid{0};
 };
 
+/// One cell scheduled by the DU (Version 10). The first scheduler slot of a cell claims a free entry by setting
+/// pci_plus1, so the claimed entries are the leading ones. Interval values, except the PRB counts.
+struct du_cell_acc {
+  std::atomic<uint32_t> pci_plus1{0};
+  std::atomic<uint32_t> nof_dl_prbs{0}, nof_ul_prbs{0};
+  std::atomic<uint32_t> sched_slots{0}, dl_slots{0}, ul_slots{0};
+  std::atomic<uint64_t> sched_latency_sum_us{0}, sched_latency_max_us{0};
+  std::atomic<uint32_t> dl_grants{0}, ul_grants{0}, dl_retx_grants{0}, ul_retx_grants{0};
+  std::atomic<uint64_t> dl_prbs{0}, ul_prbs{0}, dl_tbs_bytes{0}, ul_tbs_bytes{0}, dl_mcs_sum{0}, ul_mcs_sum{0};
+};
+
+/// F1-C traffic of one DU association of the CU-CP (Version 10). Index 0 = DL (CU-CP -> DU), 1 = UL.
+struct f1c_du_acc {
+  std::atomic<bool>                    used{false};
+  std::atomic<uint64_t>                gnb_du_id{0};
+  std::atomic<uint32_t>                link_up{0};
+  std::array<std::atomic<uint64_t>, 2> msgs{}, bytes{}, rrc_msgs{};
+};
+
+/// CU-CP UE of a gNB-CU-CP UE E1AP ID (Version 10), stored at E1AP ID % max_nof_ues.
+struct e1ap_cucp_link {
+  std::atomic<uint64_t> e1ap_id_plus1{0};
+  std::atomic<uint32_t> cu_cp_ue_index{0};
+};
+
 struct global_state {
   config cfg;
 
@@ -483,6 +510,13 @@ struct global_state {
 
   // L1 FAPI P7 boundary per sector (Version 7 extension).
   std::array<fapi_sector_acc, max_rc_cells> fapi_sectors;
+
+  // Version 10: DU cells, F1-C per DU association, CU-UP UE to CU-CP UE links.
+  std::array<du_cell_acc, AURORA_MAX_DU_CELLS>   du_cells;
+  std::array<f1c_du_acc, AURORA_MAX_F1C_DUS>     f1c_dus;
+  std::array<e1ap_cucp_link, max_nof_ues>        cucp_e1ap;
+  /// gNB-CU-CP UE E1AP ID + 1 of every CU-UP UE slot, 0 when unknown.
+  std::array<std::atomic<uint64_t>, max_nof_ues> cu_up_e1ap_plus1{};
 
   std::array<mac_ue_acc, max_nof_ues>                                  mac_ues;
   /// Sink for per-UE updates of grants whose UE slot is not owned (never published).

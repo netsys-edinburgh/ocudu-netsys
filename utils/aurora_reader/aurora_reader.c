@@ -44,6 +44,7 @@
 #include "aurora_reader_influx.h"
 #include "aurora_reader_ue.h"
 #include "aurora_reader_rb.h"
+#include "aurora_reader_cells.h"
 #include "aurora_reader_aerial.h"
 #include <ctype.h>
 #include <stddef.h>
@@ -3289,8 +3290,33 @@ int main(int argc, char **argv)
         }
         total_rows++;
 
-        if (out_influx)
-            aurora_influx_set_serving_cell_pci(sample_serving_cell_pci(&batch[batch_count]));
+        /* Version 10: cells of a DU, DUs of a CU. A DU publishing its cells sets serving_cell_pci only with one cell
+         * (the per-cell points carry their own pci). */
+        static aurora_cells_t cells;
+        if (out_influx) {
+            uint64_t cells_ts;
+            for (;;) {
+                uint32_t seq = aurora_seq_read_begin(metrics);
+                cells_ts     = metrics->timestamp_us;
+                aurora_cells_collect(metrics, &cells);
+                if (!aurora_seq_read_retry(metrics, seq))
+                    break;
+            }
+            const snapshot_t *cur = &batch[batch_count];
+            int pci = sample_serving_cell_pci(cur);
+            if (g_serving_cell_pci < 0 && cells.present && (cur->ran_type == RAN_DU || cur->ran_type == RAN_GNB))
+                pci = aurora_cells_du_serving_pci(&cells);
+            aurora_influx_set_serving_cell_pci(pci);
+
+            char ctags[96], cfields[2048];
+            for (uint32_t i = 0; i < cells.nof_du_cells; i++)
+                if (aurora_cells_format_du_cell(&cells, i, metrics->collection_interval_ms, ctags, sizeof(ctags), cfields, sizeof(cfields)) == 0)
+                    aurora_influx_send_point("aurora_du_cell", ctags, cfields, (unsigned long long)cells_ts);
+            for (uint32_t i = 0; i < cells.nof_cu_dus; i++)
+                if (aurora_cells_format_cu_du(&cells, i, metrics->collection_interval_ms, ctags, sizeof(ctags), cfields, sizeof(cfields)) == 0)
+                    aurora_influx_send_point("aurora_cu_du", ctags, cfields, (unsigned long long)cells_ts);
+            aurora_influx_flush_points();
+        }
 
         const bool ue_influx = out_influx && influx_per_ue;
         if (ue_fp || ue_influx) {
@@ -3319,8 +3345,13 @@ int main(int argc, char **argv)
                 if (ue_fp)
                     aurora_ue_write_csv_row(ue_fp, ue_ts, &ue_rows[u]);
                 if (ue_influx &&
-                    aurora_ue_format_point(&ue_rows[u], tags, sizeof(tags), fields, sizeof(fields)) == 0)
+                    aurora_ue_format_point(&ue_rows[u], tags, sizeof(tags), fields, sizeof(fields)) == 0) {
+                    const int ue_pci = aurora_cells_ue_pci(&cells, ue_rows[u].ue_slot);
+                    size_t    tl     = strlen(tags);
+                    if (ue_pci >= 0)
+                        snprintf(tags + tl, sizeof(tags) - tl, ",pci=%d", ue_pci);
                     aurora_influx_send_point("aurora_ue", tags, fields, (unsigned long long)ue_ts);
+                }
             }
             if (ue_influx) {
                 for (uint32_t u = 0; has_cucp && u < MAX_NO_UEs; u++) {

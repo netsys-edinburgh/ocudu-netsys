@@ -17,7 +17,8 @@
  * aurora_ue (per-UE rows, tags rnti and ue_slot) is sent with aurora_influx_send_point(), not from the CSV row.
  * So are aurora_rlc_rb and aurora_pdcp_rb (one point per active bearer, tags ue_slot, rnti, rb, rbid, mode),
  * aurora_gtp_tunnel (one point per active GTP-U tunnel, tags ue_slot, rnti, tunnel, qfi; see aurora_reader_rb.h),
- * aurora_ue_meas, aurora_cucp_ue (CU-CP per UE) and aurora_handover_du (per source DU; see aurora_reader_ue.h).
+ * aurora_ue_meas, aurora_cucp_ue (CU-CP per UE) and aurora_handover_du (per source DU; see aurora_reader_ue.h), and
+ * aurora_du_cell (per DU cell) and aurora_cu_du (per DU of a CU; see aurora_reader_cells.h).
  * Values keep the CSV text; empty and non-finite values are left out.
  */
 

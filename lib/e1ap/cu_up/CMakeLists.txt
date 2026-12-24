@@ -15,4 +15,4 @@ add_library(ocudu_e1ap_cu_up
         procedures/e1ap_cu_up_reset_procedure.cpp
         )
 target_include_directories(ocudu_e1ap_cu_up PRIVATE ..)
-target_link_libraries(ocudu_e1ap_cu_up e1ap_asn1 ocudu_e1ap_common)
+target_link_libraries(ocudu_e1ap_cu_up e1ap_asn1 ocudu_e1ap_common ocudu_aurora)

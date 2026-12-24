@@ -12,6 +12,7 @@
 #include "procedures/e1ap_cu_up_release_procedure.h"
 #include "procedures/e1ap_cu_up_setup_procedure.h"
 #include "ocudu/asn1/e1ap/common.h"
+#include "ocudu/aurora/aurora.h"
 
 using namespace ocudu;
 using namespace asn1::e1ap;
@@ -259,6 +260,8 @@ void e1ap_cu_up_impl::handle_bearer_context_setup_request(const bearer_context_s
                       int_to_gnb_cu_cp_ue_e1ap_id(msg->gnb_cu_cp_ue_e1ap_id),
                       asn1_to_activity_notification_level(msg->activity_notif_level.value));
   e1ap_ue_context& ue_ctxt = ue_ctxt_list[cu_up_ue_e1ap_id];
+  aurora::on_e1ap_cu_up_ue(static_cast<unsigned>(bearer_context_setup_response_msg.ue_index),
+                           msg->gnb_cu_cp_ue_e1ap_id);
 
   ue_ctxt.logger.log_debug("Added UE context");
 

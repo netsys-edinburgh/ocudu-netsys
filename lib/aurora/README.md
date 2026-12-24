@@ -142,6 +142,11 @@ retries while InfluxDB is unreachable and holds the token.
   Aerial `dl_mbps` is `PHY_DL_throughput_mbps`, `pdcp_dl_mbps` is `PDCP_DL_throughput_mbps`, KPM `DRB.UEThpDl` is
   `KPM_DL_DRB.UEThp`. Where two columns differ only by the layer word (`bsr_avg`, `mac_bsr_avg`), the one with it keeps
   it (`MAC_UL_bsr_avg`, `MAC_UL_mac_bsr_avg`). `aurora_anomaly` keeps `anomaly_label`.
+- Several cells or DUs: a DU with several cells, or a CU-CP with several cells, leaves `serving_cell_pci` out of its
+  aggregate points (they sum every cell). The DU then sends one `aurora_du_cell` point per cell (tag `pci`) and tags
+  every `aurora_ue` point with the UE's PCell (`pci`); the CU sends one `aurora_cu_du` point per DU (tag `gnb_du_id`).
+  The CU joins the PDCP and GTP-U traffic of a CU-UP UE to its DU through the gNB-CU-CP UE E1AP ID, which needs the
+  CU-CP and the CU-UP in one process (`ran_type` cu or gnb); a CU-UP-only process reports no DU.
 - Measurements, by CSV column prefix (the last column gives the field key before the renaming above):
 
 | Measurement | Columns | Extra tag | Field key |
@@ -160,6 +165,8 @@ retries while InfluxDB is unreachable and holds the token.
 | `aurora_gtp_tunnel` | per-tunnel rows, see [Per-bearer output](#per-bearer-output) (not CSV columns) | `ue_slot`, `rnti`, `tunnel`, `qfi` | field name |
 | `aurora_ue_meas`, `aurora_cucp_ue` | CU-CP per-UE rows, see [CU-CP per-UE output](#cu-cp-per-ue-output) (not CSV columns) | see there | field name |
 | `aurora_handover_du` | one point per `ext.ho_du[]` entry, all 16 (the CSV keeps `--csv-ho-dus` blocks) | `gnb_du_id` | `exec_attempts`, `exec_success`, `exec_attempts_total`, `exec_success_total`, `exec_success_rate` |
+| `aurora_du_cell` | one point per cell the DU schedules (`ext.du_cell[]`, Version 10); not CSV columns | `pci` | `MAC_[DL\|UL_]*`: grants, retransmitted grants, PRBs, TB bytes and throughput, MCS average, PRB use, scheduler slots and decision latency, MAC UEs of the cell |
+| `aurora_cu_du` | one point per DU connected to the CU-CP (F1-C association, served cells, CU-CP UEs; Version 10); not CSV columns | `gnb_du_id`, `pci` (DU with one cell) | `F1AP_*` (messages, bytes, RRC messages, link up), `CUCP_ues`, `CUCP_cu_up_ues`, `PDCP_[DL\|UL]_*` and `GTPU_[DL\|UL]_*` of the DU's UEs |
 
 - UDP sends are split into datagrams of at most 32 kB at line boundaries. A stream (TCP, Unix) connection that drops
   is reopened at most once per second; rows that cannot be sent are dropped and counted, and the counts are printed

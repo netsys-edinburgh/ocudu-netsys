@@ -38,5 +38,24 @@ private:
   bool up = false;
 };
 
+/// \brief Per-DU F1-C accounting of one CU-CP association.
+///
+/// Holds an AURORA DU association slot while it lives. The gNB-DU ID comes from the F1 Setup Request; the link counts
+/// as up from the F1 Setup Response.
+class du_link
+{
+public:
+  du_link();
+  du_link(const du_link&)            = delete;
+  du_link& operator=(const du_link&) = delete;
+  ~du_link();
+
+  /// To be called with every message of the association, after record_message().
+  void on_message(const f1ap_message& msg, aurora::f1c_dir dir, uint32_t nof_bytes);
+
+private:
+  int slot = -1;
+};
+
 } // namespace f1c_aurora
 } // namespace ocudu

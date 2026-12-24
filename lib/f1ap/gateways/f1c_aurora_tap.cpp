@@ -117,6 +117,41 @@ f1c_aurora::link_tracker::~link_tracker()
   }
 }
 
+f1c_aurora::du_link::du_link() : slot(aurora::on_f1c_du_open()) {}
+
+f1c_aurora::du_link::~du_link()
+{
+  aurora::on_f1c_du_close(slot);
+}
+
+void f1c_aurora::du_link::on_message(const f1ap_message& msg, aurora::f1c_dir dir, uint32_t nof_bytes)
+{
+  if (slot < 0 || !aurora::is_active()) {
+    return;
+  }
+  aurora::f1c_proc proc = aurora::f1c_proc::other;
+  switch (msg.pdu.type().value) {
+    case f1ap_pdu_c::types_opts::init_msg:
+      proc = to_aurora_proc(msg.pdu.init_msg().proc_code);
+      if (msg.pdu.init_msg().proc_code == ASN1_F1AP_ID_F1_SETUP) {
+        aurora::on_f1c_du_id(slot, msg.pdu.init_msg().value.f1_setup_request()->gnb_du_id);
+      }
+      break;
+    case f1ap_pdu_c::types_opts::successful_outcome:
+      proc = to_aurora_proc(msg.pdu.successful_outcome().proc_code);
+      if (is_f1_setup_response(msg)) {
+        aurora::on_f1c_du_link_up(slot);
+      }
+      break;
+    case f1ap_pdu_c::types_opts::unsuccessful_outcome:
+      proc = to_aurora_proc(msg.pdu.unsuccessful_outcome().proc_code);
+      break;
+    default:
+      return;
+  }
+  aurora::on_f1c_du_message(slot, dir, proc, nof_bytes);
+}
+
 void f1c_aurora::link_tracker::on_dl_message(const f1ap_message& msg)
 {
   if (!up && is_f1_setup_response(msg)) {

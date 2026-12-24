@@ -549,7 +549,7 @@ void cell_event_manager::handle_ue_creation(ue_config_update_event ev)
       // Trace/log event.
       ev_logger.enqueue(scheduler_event_logger::ue_creation_event{ue_index, crnti, cell_cfg.cell_index});
       metrics.handle_ue_creation(ue_index, crnti, pci);
-      aurora::on_ue_created(ue_index, to_underlying(crnti));
+      aurora::on_ue_created(ue_index, to_underlying(crnti), static_cast<unsigned>(pci));
       // OAI dl_max_mcs: link-adaptation ceiling for the UE (scheduler expert DL MCS range upper bound).
       aurora::on_dl_max_mcs(ue_index, cell_cfg.expert_cfg.ue.dl_mcs.stop().value());
     }

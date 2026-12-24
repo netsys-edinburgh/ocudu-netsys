@@ -24,6 +24,8 @@ static const layer_t k_layers[] = {
     {"aurora_ue", "MAC", {NULL}},
     {"aurora_csi", "MAC", {NULL}},
     {"aurora_sched", "MAC", {NULL}},
+    {"aurora_du_cell", "MAC", {NULL}},
+    {"aurora_cu_du", "CUCP", {"cucp"}}, /* f1c_, pdcp_, gtp_ fields: see aurora_influx_field_name() */
     {"aurora_du_high", "DUHIGH", {"duh"}},
     {"aurora_rlc", "RLC", {"rlc"}},
     {"aurora_rlc_rb", "RLC", {NULL}},
@@ -186,6 +188,16 @@ const char *aurora_influx_field_name(const char *measurement, const char *field,
             memmove(tok, tok + 1, sizeof(tok[0]) * (size_t)--n);
         } else if (is(tok[0], "power") || is(tok[0], "energy")) {
             layer = "PLATFORM";
+        }
+    }
+    if (!strcmp(measurement, "aurora_cu_du") && n > 0) {
+        static const struct { const char *word, *layer; } k_cu_du[] = {{"f1c", "F1AP"}, {"pdcp", "PDCP"}, {"gtp", "GTPU"}};
+        for (size_t i = 0; i < sizeof(k_cu_du) / sizeof(k_cu_du[0]); i++) {
+            if (is(tok[0], k_cu_du[i].word)) {
+                layer = k_cu_du[i].layer;
+                memmove(tok, tok + 1, sizeof(tok[0]) * (size_t)--n);
+                break;
+            }
         }
     }
 

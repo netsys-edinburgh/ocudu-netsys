@@ -122,7 +122,11 @@ struct grant_info {
   unsigned slot_index = 0;
 };
 
-void on_ue_created(unsigned ue_index, uint16_t rnti) noexcept;
+/// PCI value of a UE whose PCell is not known.
+constexpr unsigned unknown_pci = 0xffffffffU;
+
+/// MAC UE created, with the PCI of its PCell (unknown_pci when not known).
+void on_ue_created(unsigned ue_index, uint16_t rnti, unsigned pcell_pci = unknown_pci) noexcept;
 void on_ue_removed(unsigned ue_index) noexcept;
 void on_pdsch_grant(const grant_info& grant) noexcept;
 void on_pusch_grant(const grant_info& grant) noexcept;
@@ -243,6 +247,22 @@ void on_scheduler_slot(unsigned pci,
                        unsigned                  nof_cell_prbs,
                        bool                      is_dl_slot,
                        bool                      is_ul_slot) noexcept;
+
+/// UE grants of one scheduler slot of a cell, summed over the grants.
+struct sched_cell_slot {
+  unsigned                  pci         = 0;
+  unsigned                  nof_dl_prbs = 0; ///< PRBs of the cell.
+  unsigned                  nof_ul_prbs = 0;
+  bool                      is_dl_slot  = false;
+  bool                      is_ul_slot  = false;
+  std::chrono::microseconds decision_latency{0};
+  unsigned                  dl_grants = 0, ul_grants = 0, dl_retx_grants = 0, ul_retx_grants = 0;
+  unsigned                  dl_prbs = 0, ul_prbs = 0;
+  uint64_t                  dl_tbs_bytes = 0, ul_tbs_bytes = 0;
+  unsigned                  dl_mcs_sum = 0, ul_mcs_sum = 0;
+};
+/// Scheduler result of one slot of a cell, for the per-cell statistics of a DU with several cells.
+void on_sched_cell_slot(const sched_cell_slot& slot) noexcept;
 
 /// Number of bins of the scheduler decision latency histogram (same as scheduler_cell_metrics).
 constexpr unsigned sched_lat_hist_bins = 10;
@@ -498,6 +518,26 @@ struct f1c_msg_info {
 };
 
 void on_f1c_message(const f1c_msg_info& msg) noexcept;
+
+/// \brief Opens the per-DU F1-C accounting of a new F1-C association of the CU-CP.
+///
+/// Returns the association slot, or -1 when every slot is taken (the traffic then counts only in the totals).
+int on_f1c_du_open() noexcept;
+/// Closes an association slot returned by on_f1c_du_open().
+void on_f1c_du_close(int du_slot) noexcept;
+/// gNB-DU ID of the association (F1 Setup Request).
+void on_f1c_du_id(int du_slot, uint64_t gnb_du_id) noexcept;
+/// F1 link of the association established (F1 Setup Response).
+void on_f1c_du_link_up(int du_slot) noexcept;
+/// F1AP message of the association, in addition to on_f1c_message().
+void on_f1c_du_message(int du_slot, f1c_dir dir, f1c_proc proc, uint32_t nof_bytes) noexcept;
+
+/// \brief E1AP UE context created in the CU-CP: links the CU-CP UE to its gNB-CU-CP UE E1AP ID.
+///
+/// With on_e1ap_cu_up_ue() it maps the CU-UP UEs (PDCP, GTP-U) to the CU-CP UEs and so to their DU.
+void on_e1ap_cu_cp_ue(unsigned cu_cp_ue_index, uint64_t cu_cp_ue_e1ap_id) noexcept;
+/// E1AP UE context created in the CU-UP: links the CU-UP UE to the gNB-CU-CP UE E1AP ID of the request.
+void on_e1ap_cu_up_ue(unsigned cu_up_ue_index, uint64_t cu_cp_ue_e1ap_id) noexcept;
 /// Received F1AP PDU that could not be decoded.
 void on_f1c_decode_error(f1c_dir dir) noexcept;
 /// F1 link established (F1 Setup Response sent/received) or closed.

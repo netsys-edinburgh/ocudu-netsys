@@ -10,7 +10,8 @@
  *          KPI has no direction.
  *   kpi    the rest of the CSV name, without the layer word it starts with; "mbps" reads "throughput_mbps".
  * E.g. aurora_mac mac_dl_mcs_avg -> MAC_DL_mcs_avg, aurora_aerial dl_mbps -> PHY_DL_throughput_mbps,
- * aurora_pdcp pdcp_dl_mbps -> PDCP_DL_throughput_mbps, aurora_kpm DRB.UEThpDl -> KPM_DL_DRB.UEThp.
+ * aurora_pdcp pdcp_dl_mbps -> PDCP_DL_throughput_mbps, aurora_kpm DRB.UEThpDl -> KPM_DL_DRB.UEThp. aurora_du_cell
+ * fields are MAC; aurora_cu_du fields take the layer of their f1c_ / pdcp_ / gtp_ word (F1AP, PDCP, GTPU), else CUCP.
  * The CSV output keeps the original column names.
  */
 #ifndef AURORA_READER_NAMES_H
