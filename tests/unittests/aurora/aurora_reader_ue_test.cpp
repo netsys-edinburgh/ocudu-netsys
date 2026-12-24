@@ -165,9 +165,9 @@ TEST(aurora_reader_ue, influx_points_are_tagged_with_rnti_and_ue_slot)
   ASSERT_GT(len, 0);
   std::vector<std::string> lines = split(std::string(buf, size_t(len)), '\n');
   ASSERT_GE(lines.size(), 2U);
-  EXPECT_EQ(lines[0].rfind("aurora_ue,source=aurora,rnti=17921,ue_slot=1 dl_mcs=27,", 0), 0U);
-  EXPECT_NE(lines[0].find("crc_delay_avg_ms=1.500"), std::string::npos);
-  EXPECT_EQ(lines[0].find("pucch_rsrp="), std::string::npos);
+  EXPECT_EQ(lines[0].rfind("aurora_ue,source=aurora,rnti=17921,ue_slot=1 MAC_DL_mcs=27,", 0), 0U);
+  EXPECT_NE(lines[0].find("MAC_UL_crc_delay_avg_ms=1.500"), std::string::npos);
+  EXPECT_EQ(lines[0].find("MAC_UL_pucch_rsrp="), std::string::npos);
   EXPECT_EQ(lines[0].substr(lines[0].size() - 8), " 1234000");
   EXPECT_EQ(lines[1].rfind("aurora_ue,source=aurora,rnti=17927,ue_slot=7 ", 0), 0U);
 

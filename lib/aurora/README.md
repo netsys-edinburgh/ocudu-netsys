@@ -128,8 +128,21 @@ retries while InfluxDB is unreachable and holds the token.
 
 - One point per sample and measurement, timestamped with `timestamp_us` (nanosecond precision in the line protocol).
   The fields are the CSV columns, with the same values; empty and non-finite values are left out.
-- Every point carries `source=aurora`, `ran_component=<gnb|du|cu|cu-cp|cu-up>` and the extra tags.
-- Measurements, by CSV column prefix:
+- Every point carries `source=aurora`, `ran_component=<gnb|du|cu|cu-cp|cu-up>`, the extra tags and
+  `serving_cell_pci`: the PCI of the cell the DU (or gNB) schedules, or of the only cell served to a CU-CP. A CU-CP
+  with several cells leaves the tag out (its per-UE points carry the UE's PCell as `pci`). `--serving-cell-pci <n>`
+  (`AURORA_SERVING_CELL_PCI`) sets it instead.
+- Field keys read `<LAYER>[_<DIR>]_<kpi>` (see `utils/aurora_reader/aurora_reader_names.h`); the CSV keeps the column
+  names. `LAYER` is the RAN layer or source: `PHY`, `FH` (Aerial NIC), `FAPI`, `MAC`, `DUHIGH`, `RLC`, `PDCP`, `F1U`,
+  `F1AP`, `GTPU`, `NGAP`, `RRC`, `CUCP`, `HO`, `MEAS`, `KPM`, `RC`, or `PLATFORM` (host, container, process, threads,
+  flows, buffer pools, GPU power). `DIR` is `DL` or `UL` for a KPI of one link direction: an explicit `dl`/`ul` in the
+  column name, else the channel or side (PDSCH, CQI, RI, PMI: DL; PUSCH, PUCCH, PRACH, SRS, BSR, PHR, TA, CRC, UCI:
+  UL; PDCP and RLC tx: DL, rx: UL; GTP-U on N3 rx: DL, tx: UL; fronthaul tx: DL, rx: UL). `kpi` is the rest of the
+  column name without its layer word; `mbps` reads `throughput_mbps`. E.g. `mac_dl_mcs_avg` is `MAC_DL_mcs_avg`,
+  Aerial `dl_mbps` is `PHY_DL_throughput_mbps`, `pdcp_dl_mbps` is `PDCP_DL_throughput_mbps`, KPM `DRB.UEThpDl` is
+  `KPM_DL_DRB.UEThp`. Where two columns differ only by the layer word (`bsr_avg`, `mac_bsr_avg`), the one with it keeps
+  it (`MAC_UL_bsr_avg`, `MAC_UL_mac_bsr_avg`). `aurora_anomaly` keeps `anomaly_label`.
+- Measurements, by CSV column prefix (the last column gives the field key before the renaming above):
 
 | Measurement | Columns | Extra tag | Field key |
 |-------------|---------|-----------|-----------|

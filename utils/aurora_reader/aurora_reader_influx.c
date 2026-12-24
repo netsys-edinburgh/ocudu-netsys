@@ -12,7 +12,8 @@
  *                   level) without the cell tag, field = <field>
  *   aurora_anomaly  anomaly_label (string field: normal, mac_contention, pdcp_contention+..., unknown)
  *   aurora_mac      every other column (HARQ, CRC, SINR/CQI/BSR, FAPI, per-UE MAC aggregates, ...)
- * Outside flows, threads and KPMs, the field key is the full CSV column name.
+ * Field keys follow aurora_reader_names.h (<LAYER>[_<DIR>]_<kpi>), for these series and for the points below.
+ * Every point carries the tag serving_cell_pci (aurora_influx_set_serving_cell_pci()) when the PCI is known.
  * aurora_ue (per-UE rows, tags rnti and ue_slot) is sent with aurora_influx_send_point(), not from the CSV row.
  * So are aurora_rlc_rb and aurora_pdcp_rb (one point per active bearer, tags ue_slot, rnti, rb, rbid, mode),
  * aurora_gtp_tunnel (one point per active GTP-U tunnel, tags ue_slot, rnti, tunnel, qfi; see aurora_reader_rb.h),
@@ -21,6 +22,7 @@
  */
 
 #include "aurora_reader_influx.h"
+#include "aurora_reader_names.h"
 
 #include <errno.h>
 #include <math.h>
@@ -39,9 +41,11 @@
 typedef enum { TRANSPORT_NONE = 0, TRANSPORT_UDP, TRANSPORT_TCP, TRANSPORT_UNIX } transport_t;
 
 typedef struct {
-    char  *key;      /* escaped "measurement,tags" */
-    int   *cols;     /* CSV column indices of the fields */
-    char **fields;   /* escaped field keys, parallel to cols */
+    char  *key;         /* escaped "measurement,tags" */
+    char  *measurement;
+    int   *cols;        /* CSV column indices of the fields */
+    char **fields;      /* escaped field keys, parallel to cols */
+    char **csv_names;   /* CSV names of the fields, parallel to cols */
     int    nof_cols;
 } series_t;
 
@@ -53,6 +57,7 @@ static time_t      g_last_connect_attempt = 0;
 static int         g_reported_unreachable = 0;
 
 static char   g_tags[1024] = "";   /* escaped ",k=v,k=v" common to all points */
+static char   g_row_tags[64] = "";  /* ",serving_cell_pci=<pci>" of the current sample, or empty */
 static series_t *g_series = NULL;
 static int    g_nof_series = 0;
 static int    g_nof_columns = 0;
@@ -277,18 +282,44 @@ static int series_for(const char *measurement, const char *tag_key, const char *
     series_t *s = realloc(g_series, sizeof(series_t) * (size_t)(g_nof_series + 1));
     if (!s) { perror("aurora_reader: realloc"); exit(1); }
     g_series = s;
-    g_series[g_nof_series] = (series_t){key.data, NULL, NULL, 0};
+    g_series[g_nof_series] = (series_t){key.data, strdup(measurement), NULL, NULL, NULL, 0};
     return g_nof_series++;
+}
+
+/* Index of InfluxDB field @name in series @s, or -1. */
+static int series_field(const series_t *s, const char *name)
+{
+    for (int k = 0; k < s->nof_cols; k++)
+        if (!strcmp(s->fields[k], name))
+            return k;
+    return -1;
 }
 
 static void series_add(int idx, int col, const char *field)
 {
     series_t *s = &g_series[idx];
-    s->cols   = realloc(s->cols, sizeof(int) * (size_t)(s->nof_cols + 1));
-    s->fields = realloc(s->fields, sizeof(char *) * (size_t)(s->nof_cols + 1));
-    if (!s->cols || !s->fields) { perror("aurora_reader: realloc"); exit(1); }
-    s->cols[s->nof_cols]   = col;
-    s->fields[s->nof_cols] = escaped_dup(field, ", =");
+    char      name[256], full[256];
+    aurora_influx_field_name(s->measurement, field, 1, name, sizeof(name));
+    int other = series_field(s, name);
+    if (other >= 0) {
+        /* Two CSV names that differ only by the layer word they start with (bsr_avg, mac_bsr_avg): the one with the
+         * word keeps it in the field name. */
+        aurora_influx_field_name(s->measurement, field, 0, full, sizeof(full));
+        if (strcmp(full, name) != 0) {
+            snprintf(name, sizeof(name), "%s", full);
+        } else {
+            aurora_influx_field_name(s->measurement, s->csv_names[other], 0, full, sizeof(full));
+            free(s->fields[other]);
+            s->fields[other] = escaped_dup(full, ", =");
+        }
+    }
+    s->cols      = realloc(s->cols, sizeof(int) * (size_t)(s->nof_cols + 1));
+    s->fields    = realloc(s->fields, sizeof(char *) * (size_t)(s->nof_cols + 1));
+    s->csv_names = realloc(s->csv_names, sizeof(char *) * (size_t)(s->nof_cols + 1));
+    if (!s->cols || !s->fields || !s->csv_names) { perror("aurora_reader: realloc"); exit(1); }
+    s->cols[s->nof_cols]      = col;
+    s->fields[s->nof_cols]    = escaped_dup(name, ", =");
+    s->csv_names[s->nof_cols] = strdup(field);
     s->nof_cols++;
 }
 
@@ -406,6 +437,7 @@ int aurora_influx_send_row(const char *row)
         const series_t *s     = &g_series[i];
         size_t          start = out.len;
         buf_puts(&out, s->key);
+        buf_puts(&out, g_row_tags);
         buf_puts(&out, " ");
         int nof_fields = 0;
         for (int k = 0; k < s->nof_cols; k++) {
@@ -441,6 +473,44 @@ int aurora_influx_send_row(const char *row)
     return rc;
 }
 
+void aurora_influx_set_serving_cell_pci(int pci)
+{
+    if (pci < 0 || pci > 1007)
+        g_row_tags[0] = '\0';
+    else
+        snprintf(g_row_tags, sizeof(g_row_tags), ",serving_cell_pci=%d", pci);
+}
+
+/* Copies fieldset "k=v,k=v" (keys unescaped, string values quoted) to @b with every key renamed as in
+ * aurora_reader_names.h. */
+static void put_renamed_fields(buf_t *b, const char *measurement, const char *fieldset)
+{
+    const char *p = fieldset;
+    while (*p) {
+        const char *eq = strchr(p, '=');
+        if (!eq) {
+            buf_puts(b, p);
+            return;
+        }
+        char key[256], name[256];
+        snprintf(key, sizeof(key), "%.*s", (int)(eq - p), p);
+        buf_puts(b, aurora_influx_field_name(measurement, key, 1, name, sizeof(name)));
+        /* Value up to the next comma outside quotes. */
+        const char *v;
+        int         quoted = 0;
+        for (v = eq + 1; *v && (quoted || *v != ','); v++) {
+            if (*v == '\\' && v[1]) { v++; continue; }
+            if (*v == '"') quoted = !quoted;
+        }
+        buf_put(b, eq, (size_t)(v - eq));
+        if (*v == ',') {
+            buf_puts(b, ",");
+            v++;
+        }
+        p = v;
+    }
+}
+
 /* Points queued by aurora_influx_send_point(). */
 static buf_t g_pending_points = {0};
 
@@ -451,6 +521,7 @@ int aurora_influx_send_point(const char *measurement, const char *tagset, const 
     if (!fieldset || !*fieldset) return 0;
     buf_put_escaped(&g_pending_points, measurement, ", ");
     buf_puts(&g_pending_points, g_tags);
+    buf_puts(&g_pending_points, g_row_tags);
     if (tagset && *tagset) {
         buf_puts(&g_pending_points, ",");
         buf_puts(&g_pending_points, tagset);
@@ -458,7 +529,7 @@ int aurora_influx_send_point(const char *measurement, const char *tagset, const 
     char ts[48];
     snprintf(ts, sizeof(ts), " %llu000\n", timestamp_us);
     buf_puts(&g_pending_points, " ");
-    buf_puts(&g_pending_points, fieldset);
+    put_renamed_fields(&g_pending_points, measurement, fieldset);
     buf_puts(&g_pending_points, ts);
     return 0;
 }
@@ -483,8 +554,13 @@ void aurora_influx_close(void)
     if (g_fd >= 0) close(g_fd);
     g_fd = -1;
     for (int i = 0; i < g_nof_series; i++) {
-        for (int k = 0; k < g_series[i].nof_cols; k++) free(g_series[i].fields[k]);
+        for (int k = 0; k < g_series[i].nof_cols; k++) {
+            free(g_series[i].fields[k]);
+            free(g_series[i].csv_names[k]);
+        }
         free(g_series[i].fields);
+        free(g_series[i].csv_names);
+        free(g_series[i].measurement);
         free(g_series[i].cols);
         free(g_series[i].key);
     }
@@ -493,6 +569,7 @@ void aurora_influx_close(void)
     g_nof_series = 0;
     g_nof_columns = 0;
     g_tags[0]     = '\0';
+    g_row_tags[0] = '\0';
     g_transport   = TRANSPORT_NONE;
     free(g_pending_points.data);
     g_pending_points = (buf_t){0};

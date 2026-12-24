@@ -199,9 +199,9 @@ TEST(aurora_reader_aerial, influx_maps_cell_columns_to_aurora_aerial_with_cell_t
   ssize_t len = ::recv(rx, buf, sizeof(buf), 0);
   ASSERT_GT(len, 0);
   std::string text(buf, size_t(len));
-  EXPECT_NE(text.find("aurora_aerial scrape_ok=1 "), std::string::npos) << text;
-  EXPECT_NE(text.find("aurora_aerial,cell=1 pdsch_tb=50 "), std::string::npos) << text;
-  EXPECT_NE(text.find("aurora_aerial,cell=12 dl_mbps=2.5 "), std::string::npos) << text;
+  EXPECT_NE(text.find("aurora_aerial PHY_scrape_ok=1 "), std::string::npos) << text;
+  EXPECT_NE(text.find("aurora_aerial,cell=1 PHY_DL_pdsch_tb=50 "), std::string::npos) << text;
+  EXPECT_NE(text.find("aurora_aerial,cell=12 PHY_DL_throughput_mbps=2.5 "), std::string::npos) << text;
 
   aurora_influx_close();
   ::close(rx);

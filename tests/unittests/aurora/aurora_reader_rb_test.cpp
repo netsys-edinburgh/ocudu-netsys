@@ -172,7 +172,7 @@ TEST(aurora_reader_rb, pdcp_points_are_sent_as_aurora_pdcp_rb)
   ssize_t len = ::recv(rx, buf, sizeof(buf), 0);
   ASSERT_GT(len, 0);
   std::string line(buf, size_t(len));
-  EXPECT_EQ(line.rfind("aurora_pdcp_rb,ue_slot=0,rnti=1,rb=drb,rbid=1,mode=am txpdu_pkts=0,", 0), 0U);
+  EXPECT_EQ(line.rfind("aurora_pdcp_rb,ue_slot=0,rnti=1,rb=drb,rbid=1,mode=am PDCP_DL_txpdu_pkts=0,", 0), 0U);
   EXPECT_NE(line.find(" 1234000\n"), std::string::npos);
 
   aurora_influx_close();
@@ -186,7 +186,8 @@ TEST(aurora_reader_rb, gtp_points_carry_tunnel_and_qfi_tags)
   g.rnti                          = 4;
   g.qfi                           = 9;
   g.teidgnb                       = 0x100;
-  g.tx_bytes                      = 25000; // 2 Mbps over 100 ms.
+  g.rx_bytes                      = 25000; // 2 Mbps from the UPF over 100 ms.
+  g.tx_bytes                      = 12500; // 1 Mbps towards the UPF.
   g.tx_loss_rate                  = 0.5F;
   static aurora_gtp_rec_t recs[AURORA_RB_MAX_RECS];
   ASSERT_EQ(aurora_rb_collect_gtp(m.get(), recs), 1);
@@ -196,6 +197,7 @@ TEST(aurora_reader_rb, gtp_points_carry_tunnel_and_qfi_tags)
   EXPECT_STREQ(tags, "ue_slot=3,rnti=4,tunnel=1,qfi=9");
   EXPECT_TRUE(has(fields, "teidgnb=256"));
   EXPECT_TRUE(has(fields, "dl_mbps=2.0000"));
+  EXPECT_TRUE(has(fields, "ul_mbps=1.0000"));
   EXPECT_TRUE(has(fields, "tx_loss_rate=0.500000"));
 }
 

@@ -448,6 +448,7 @@ typedef struct {
 
     /* Group 11 — RC cell (cell 0 = primary serving cell) */
     int      rc_cell_count;
+    int      rc0_cell_id;        /* PCI of the DU's (last configured) cell; -1 without an RC cell */
     double   rc0_sinr_avg;
     uint32_t rc0_cell_load_pct;
     uint32_t rc0_interference_lvl;
@@ -1087,8 +1088,10 @@ static void fill_snapshot(snapshot_t *s, const struct aurora_metrics *m)
 
     /* --- Group 11: RC cell (cell 0 = primary) --- */
     s->rc_cell_count = (int)m->rc_cell_count;
+    s->rc0_cell_id   = -1;
     if (m->rc_cell_count > 0) {
         const aurora_rc_stats_t *rc = &m->rc_metrics[0];
+        s->rc0_cell_id         = (int)rc->cell_id;
         s->rc0_sinr_avg        = rc->sinr_avg;
         s->rc0_cell_load_pct   = rc->cell_load_percent;
         s->rc0_interference_lvl = rc->interference_level;
@@ -1206,6 +1209,25 @@ typedef struct {
                         * extension columns so that the earlier columns of these roles keep their position */
     bool cucp;        /* CU-CP RRC, measurement report, UE, cell and NGAP columns (extension version 6) */
 } csv_gates_t;
+
+/* --serving-cell-pci / AURORA_SERVING_CELL_PCI; -1 when not set. */
+static int g_serving_cell_pci = -1;
+
+/*
+ * Returns the serving cell PCI of a sample for the serving_cell_pci InfluxDB tag: the configured value, else the
+ * PCI of the cell a DU (or gNB) schedules (RC cell 0), else the PCI of the only cell served to a CU-CP. -1 when
+ * unknown or when a CU-CP serves several cells (its per-UE points carry the UE's PCell as tag pci).
+ */
+static int sample_serving_cell_pci(const snapshot_t *s)
+{
+    if (g_serving_cell_pci >= 0)
+        return g_serving_cell_pci;
+    if ((s->ran_type == RAN_DU || s->ran_type == RAN_GNB) && s->rc_cell_count > 0)
+        return s->rc0_cell_id;
+    if (s->ext.cucp_present && s->ext.cucp_cell_count == 1 && s->ext.cucp_cell[0].valid)
+        return (int)s->ext.cucp_cell[0].pci;
+    return -1;
+}
 
 static csv_gates_t compute_csv_gates(ran_type_t rt)
 {
@@ -2471,6 +2493,8 @@ int main(int argc, char **argv)
     /* OCUDU: outputs. Environment variables give the defaults (convenient in Kubernetes), CLI options win. */
     bool        out_csv    = true, out_influx = false;
     const char *influx_url = getenv("AURORA_INFLUX_URL") ? getenv("AURORA_INFLUX_URL") : "udp://127.0.0.1:8094";
+    if (getenv("AURORA_SERVING_CELL_PCI") && *getenv("AURORA_SERVING_CELL_PCI"))
+        g_serving_cell_pci = atoi(getenv("AURORA_SERVING_CELL_PCI"));
     const char *output_mode = getenv("AURORA_OUTPUT_MODE");
     /* OCUDU: samples of the first warmup_s seconds after the first publication are dropped (CSV and InfluxDB), e.g. so
      * that a restarted RAN process records only once its cell is up and its UEs are attached again. */
@@ -2509,6 +2533,8 @@ int main(int argc, char **argv)
                 "  --influx-url <url>   Telegraf socket_listener: udp://host:port, tcp://host:port or\n"
                 "                       unix:///path (default udp://127.0.0.1:8094, env AURORA_INFLUX_URL)\n"
                 "  --influx-tag <k=v>   Extra tag on every InfluxDB point, repeatable\n"
+                "  --serving-cell-pci <n>  serving_cell_pci tag on every InfluxDB point (0-1007; default: the\n"
+                "                       DU's cell, or the CU-CP's only cell; env AURORA_SERVING_CELL_PCI)\n"
                 "                       (also env AURORA_INFLUX_TAGS=k=v,k=v)\n"
                 "  --no-influx-per-bearer  Do not send the per-bearer InfluxDB measurements aurora_rlc_rb,\n"
                 "                       aurora_pdcp_rb (tags ue_slot, rnti, rb, rbid, mode) and aurora_gtp_tunnel\n"
@@ -2578,6 +2604,8 @@ int main(int argc, char **argv)
             output_mode = argv[++i];
         } else if (!strcmp(argv[i], "--influx-url") && i + 1 < argc) {
             influx_url = argv[++i];
+        } else if (!strcmp(argv[i], "--serving-cell-pci") && i + 1 < argc) {
+            g_serving_cell_pci = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--influx-tag") && i + 1 < argc) {
             if (nof_influx_cli_tags < (int)(sizeof(influx_cli_tags) / sizeof(influx_cli_tags[0])))
                 influx_cli_tags[nof_influx_cli_tags++] = argv[i + 1];
@@ -3260,6 +3288,9 @@ int main(int argc, char **argv)
             batch[batch_count].aerial_fresh = 0;
         }
         total_rows++;
+
+        if (out_influx)
+            aurora_influx_set_serving_cell_pci(sample_serving_cell_pci(&batch[batch_count]));
 
         const bool ue_influx = out_influx && influx_per_ue;
         if (ue_fp || ue_influx) {

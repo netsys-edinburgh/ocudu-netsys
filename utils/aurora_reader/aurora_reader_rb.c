@@ -264,9 +264,9 @@ int aurora_rb_format_gtp_point(const aurora_gtp_rec_t *rec, uint32_t interval_ms
     put_u(&f, "tx_proc_latency_us", g->tx_proc_latency_us);
     put(&f, "tx_loss_rate", "%.6f", (double)g->tx_loss_rate);
     put(&f, "rx_loss_rate", "%.6f", (double)g->rx_loss_rate);
-    /* GTP-U TX is DL (towards the DU), RX is UL (from the DU). */
-    put_mbps(&f, "dl_mbps", g->tx_bytes, interval_ms);
-    put_mbps(&f, "ul_mbps", g->rx_bytes, interval_ms);
+    /* The tunnel is the N3 tunnel of the CU-UP: RX is DL (from the UPF), TX is UL (towards the UPF). */
+    put_mbps(&f, "dl_mbps", g->rx_bytes, interval_ms);
+    put_mbps(&f, "ul_mbps", g->tx_bytes, interval_ms);
     return f.overflow ? -1 : 0;
 }
 

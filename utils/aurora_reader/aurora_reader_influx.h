@@ -4,8 +4,9 @@
  * Turns the reader's CSV header and rows into InfluxDB line protocol and sends
  * it to a local Telegraf (inputs.socket_listener, data_format = "influx"),
  * which batches, retries and forwards it to InfluxDB. Reusing the CSV writer
- * keeps both outputs identical: every CSV column becomes one field, grouped
- * into aurora_* measurements by column prefix.
+ * keeps both outputs in step: every CSV column becomes one field, grouped
+ * into aurora_* measurements by column prefix and named as in
+ * aurora_reader_names.h (<LAYER>[_<DIR>]_<kpi>).
  */
 
 #ifndef AURORA_READER_INFLUX_H
@@ -68,6 +69,11 @@ int aurora_influx_send_point(const char *measurement, const char *tagset, const 
  * are dropped). */
 int aurora_influx_flush_points(void);
 
+/*
+ * Sets the serving cell PCI (0-1007) tagged on every point sent from now on (tag serving_cell_pci). A negative
+ * value (unknown, or several cells) leaves the tag out.
+ */
+void aurora_influx_set_serving_cell_pci(int pci);
 /* Points sent / rows dropped since start. */
 unsigned long aurora_influx_rows_sent(void);
 unsigned long aurora_influx_rows_dropped(void);
